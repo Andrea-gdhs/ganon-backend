@@ -5,6 +5,7 @@ import {
   Injectable,
   InternalServerErrorException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource, EntityManager } from 'typeorm';
@@ -56,7 +57,9 @@ interface PerformanceRow {
 interface SupplierOrderLineRow {
   order_id: string;
   order_number: string;
+  created_date: string;
   order_date: string;
+  initial_expected_delivery_date: string | null;
   expected_delivery_date: string | null;
   line_id: string;
   line_number: string | number | null;
@@ -121,6 +124,15 @@ const CATEGORY_DB_VALUE: Record<CommitmentOption['category'], string> = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function postgresErrorCode(error: unknown): string | undefined {
+  if (!isRecord(error)) return undefined;
+  if (typeof error.code === 'string') return error.code;
+  if (isRecord(error.driverError) && typeof error.driverError.code === 'string') {
+    return error.driverError.code;
+  }
+  return undefined;
 }
 
 function stringValue(value: unknown, label: string, required = false): string {
@@ -351,7 +363,9 @@ export class EvaluationsService {
     const rows = (await this.dataSource.query(
       `SELECT po.id::text AS order_id,
               po.po_number AS order_number,
-              po.order_date::date::text AS order_date,
+              po.created_at::date::text AS created_date,
+              COALESCE(po.order_date::date, po.created_at::date)::text AS order_date,
+              po.initial_expected_delivery_date::date::text AS initial_expected_delivery_date,
               po.expected_delivery_date::date::text AS expected_delivery_date,
               pol.id::text AS line_id, pol.line_number, pol.item_id::text AS item_id,
               pol.item_name, COALESCE(pol.description, '') AS description, pol.unit,
@@ -374,7 +388,9 @@ export class EvaluationsService {
     const orders = new Map<string, {
       id: string;
       orderNumber: string;
+      createdDate: string;
       orderDate: string;
+      initialExpectedDeliveryDate: string | null;
       expectedDeliveryDate: string | null;
       lines: Array<Record<string, unknown>>;
     }>();
@@ -384,7 +400,9 @@ export class EvaluationsService {
         order = {
           id: row.order_id,
           orderNumber: row.order_number,
+          createdDate: row.created_date,
           orderDate: row.order_date,
+          initialExpectedDeliveryDate: row.initial_expected_delivery_date,
           expectedDeliveryDate: row.expected_delivery_date,
           lines: [],
         };
@@ -420,9 +438,12 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       po.po_number,
       po.supplier_id::text AS supplier_id,
       s.name AS supplier_name,
-      po.order_date::date::text AS order_date,
+      s.address AS supplier_address,
+      COALESCE(po.order_date::date, po.created_at::date)::text AS order_date,
+      po.initial_expected_delivery_date::date::text AS initial_expected_delivery_date,
       po.expected_delivery_date::date::text AS expected_delivery_date,
       po.status,
+      po.status_source,
       po.total_amount::text AS total_amount,
       po.currency,
       pol.id::text AS line_id,
@@ -437,7 +458,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       pol.amount::text AS line_amount
     FROM purchase_orders po
     JOIN suppliers s ON s.id = po.supplier_id
-    JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
+    LEFT JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
     WHERE ($1::uuid IS NULL OR po.supplier_id = $1::uuid)
     ORDER BY
       po.expected_delivery_date DESC,
@@ -452,12 +473,15 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     po_number: string;
     supplier_id: string;
     supplier_name: string;
+    supplier_address: string | null;
     order_date: string;
+    initial_expected_delivery_date: string | null;
     expected_delivery_date: string | null;
     status: string;
+    status_source: string | null;
     total_amount: string;
     currency: string;
-    line_id: string;
+    line_id: string | null;
     line_number: string | number | null;
     item_id: string | null;
     item_name: string;
@@ -480,11 +504,14 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
         oc: row.po_number,
         providerId: row.supplier_id,
         providerName: row.supplier_name,
+        supplierAddress: row.supplier_address,
         date: row.expected_delivery_date || row.order_date,
         orderDate: row.order_date,
+        initialExpectedDeliveryDate: row.initial_expected_delivery_date,
         expectedDeliveryDate: row.expected_delivery_date,
         amount: Number(row.total_amount),
         status: row.status,
+        statusSource: row.status_source,
         currency: row.currency,
         lines: [],
       };
@@ -496,7 +523,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     const receivedQty = Number(row.quantity_received);
     const pendingQty = Math.max(0, orderedQty - receivedQty);
 
-    (order.lines as Array<Record<string, unknown>>).push({
+    if (row.line_id) (order.lines as Array<Record<string, unknown>>).push({
       lineId: row.line_id,
       lineNumber: row.line_number,
       itemId: row.item_id,
@@ -533,18 +560,187 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     order.totalOrderedQty = totalOrdered;
     order.totalReceivedQty = totalReceived;
     order.totalPendingQty = totalPending;
-    order.fullyReceived = totalPending === 0;
-    order.deliveryStatus =
-      totalPending === 0
-        ? 'delivered'
-        : totalReceived > 0
-          ? 'partially_received'
-          : 'pending';
+    order.fullyReceived = lines.length > 0 && totalPending === 0;
+    const statusSource =
+      typeof order.statusSource === 'string' ? order.statusSource : '';
+    const storedStatus = typeof order.status === 'string' ? order.status.toLowerCase() : '';
+    const externalStatus =
+      statusSource === 'netsuite_status_sync'
+        ? storedStatus
+        : '';
+    order.deliveryStatus = ['closed', 'delivered', 'partially_received', 'pending'].includes(
+      externalStatus,
+    )
+      ? externalStatus
+      : lines.length === 0
+        ? 'pending'
+        : totalPending === 0
+          ? 'delivered'
+          : totalReceived > 0
+            ? 'partially_received'
+            : 'pending';
   }
 
   return [...orders.values()];
 }
 
+  async getCommitmentDateHistory(
+    user: PortalAuthUser,
+    orderNumber?: string,
+  ): Promise<Record<string, unknown>[]> {
+    let supplierId: string | null = null;
+    if (user.role === 'provider') {
+      if (!user.supplierId) {
+        throw new ForbiddenException('Tu usuario no tiene un proveedor asignado.');
+      }
+      supplierId = user.supplierId;
+    } else if (user.role !== 'buyer' && user.role !== 'admin') {
+      throw new ForbiddenException(
+        'No puedes consultar los cambios de fechas compromiso.',
+      );
+    }
+    try {
+      return (await this.dataSource.query(
+        `SELECT h.id::text AS id, h.supplier_id::text AS supplier_id,
+                s.name AS supplier_name, h.po_number,
+                h.previous_date::date::text AS previous_date,
+                h.new_date::date::text AS new_date,
+                h.changed_at, h.changed_by
+         FROM purchase_order_commitment_date_history h
+         JOIN suppliers s ON s.id = h.supplier_id
+         WHERE ($1::uuid IS NULL OR h.supplier_id = $1::uuid)
+           AND ($2::text IS NULL OR h.po_number = $2::text)
+         ORDER BY h.changed_at DESC, h.id DESC
+         LIMIT 1000`,
+        [supplierId, orderNumber?.trim() || null],
+      )) as Record<string, unknown>[];
+    } catch (error) {
+      const code = postgresErrorCode(error);
+      if (code === '42703' || code === '42P01') {
+        throw new ServiceUnavailableException(
+          'No está disponible el historial de fechas compromiso. Verifica que se aplicó 20261201_add_purchase_order_commitment_date_history.sql en la misma base de datos del backend y reinícialo.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async updateProviderCommitmentDate(
+    user: PortalAuthUser,
+    input: unknown,
+  ): Promise<Record<string, unknown>> {
+    if (user.role !== 'provider' || !user.supplierId) {
+      throw new ForbiddenException('Solo el proveedor asignado puede cambiar la fecha compromiso.');
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new BadRequestException('Indica la orden y la nueva fecha compromiso.');
+    }
+    const body = input as Record<string, unknown>;
+    const orderNumber = typeof body.orderNumber === 'string' ? body.orderNumber.trim() : '';
+    const newDate = typeof body.date === 'string' ? body.date.trim() : '';
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!orderNumber || orderNumber.length > 100) {
+      throw new BadRequestException('Indica un número de orden válido.');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+      throw new BadRequestException('Selecciona una fecha válida.');
+    }
+    const [year, month, day] = newDate.split('-').map(Number);
+    const parsedDate = new Date(Date.UTC(year, month - 1, day));
+    if (
+      parsedDate.getUTCFullYear() !== year ||
+      parsedDate.getUTCMonth() !== month - 1 ||
+      parsedDate.getUTCDate() !== day
+    ) {
+      throw new BadRequestException('Selecciona una fecha válida.');
+    }
+    if (reason.length > 500) {
+      throw new BadRequestException('El motivo no puede exceder 500 caracteres.');
+    }
+
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        const orders = (await manager.query(
+          `SELECT po.id::text AS id, po.expected_delivery_date::date::text AS current_date,
+                  (NOW() AT TIME ZONE 'America/Mexico_City')::date::text AS today,
+                  s.name AS supplier_name
+           FROM purchase_orders po
+           JOIN suppliers s ON s.id = po.supplier_id
+           WHERE po.supplier_id = $1::uuid AND po.po_number = $2
+           FOR UPDATE OF po`,
+          [user.supplierId, orderNumber],
+        )) as Array<{
+          id: string;
+          current_date: string | null;
+          today: string;
+          supplier_name: string;
+        }>;
+        const order = orders[0];
+        if (!order) throw new NotFoundException('No se encontró esa orden para tu proveedor.');
+        if (newDate < order.today) {
+          throw new BadRequestException('La nueva fecha compromiso no puede ser anterior a hoy.');
+        }
+        if (order.current_date === newDate) {
+          return { changed: false, orderNumber, expectedDeliveryDate: newDate };
+        }
+
+        await manager.query(
+          `SELECT set_config('app.commitment_changed_by', $1, true)`,
+          [`Proveedor: ${user.name}`.slice(0, 100)],
+        );
+        await manager.query(
+          `UPDATE purchase_orders
+           SET supplier_commitment_date_override = $2::date,
+               expected_delivery_date = $2::date,
+               updated_at = NOW()
+           WHERE id = $1::uuid`,
+          [order.id, newDate],
+        );
+        const historyRows = (await manager.query(
+          `SELECT id::text AS id, changed_at
+           FROM purchase_order_commitment_date_history
+           WHERE purchase_order_id = $1::uuid
+             AND previous_date IS NOT DISTINCT FROM $2::date
+             AND new_date = $3::date
+           ORDER BY id DESC
+           LIMIT 1`,
+          [order.id, order.current_date, newDate],
+        )) as Array<{ id: string; changed_at: string }>;
+        const history = historyRows[0];
+        if (!history) {
+          throw new InternalServerErrorException('No se pudo registrar el cambio de fecha compromiso.');
+        }
+
+        const dateLabel = (value: string | null) => value ? value.split('-').reverse().join('/') : 'sin fecha';
+        const title = 'Cambio de fecha compromiso';
+        const message = `${order.supplier_name} actualizó la fecha compromiso de la OC ${orderNumber} de ${dateLabel(order.current_date)} a ${dateLabel(newDate)}.${reason ? ` Motivo: ${reason}` : ''}`;
+        for (const recipientRole of ['buyer', 'admin', 'cedis']) {
+          await manager.query(
+            `INSERT INTO purchase_order_commitment_date_notifications
+               (id, history_id, supplier_id, po_number, recipient_role, title, message)
+             VALUES ($1::uuid, $2::bigint, $3::uuid, $4, $5, $6, $7)`,
+            [randomUUID(), history.id, user.supplierId, orderNumber, recipientRole, title, message],
+          );
+        }
+        return {
+          changed: true,
+          orderNumber,
+          previousDate: order.current_date,
+          expectedDeliveryDate: newDate,
+          changedAt: history.changed_at,
+          changedBy: user.name,
+        };
+      });
+    } catch (error) {
+      const code = postgresErrorCode(error);
+      if (code === '42703' || code === '42P01') {
+        throw new ServiceUnavailableException(
+          'Falta aplicar la migración 20261201_add_provider_commitment_date_editing.sql en la base de datos y reiniciar el backend.',
+        );
+      }
+      throw error;
+    }
+  }
 
   async previewMetrics(
     supplierId: string,
@@ -561,6 +757,181 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       null,
       EMPTY_MANUAL_EVALUATION,
     );
+  }
+
+  async updateEvaluation(
+    user: PortalAuthUser,
+    id: string,
+    value: unknown,
+  ): Promise<Record<string, unknown>> {
+    try {
+    const body = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+    const notes = typeof body.notes === 'string' ? body.notes.trim() : null;
+    const commitments = Array.isArray(body.commitments) ? body.commitments : null;
+    const resetReview = body.resetReview === true;
+
+    // Optional full-field update (edit mode)
+    const supplierId = typeof body.supplierId === 'string' ? body.supplierId.trim() : null;
+    const periodType = typeof body.periodType === 'string' ? body.periodType.trim() : null;
+    const periodStart = typeof body.periodStart === 'string' ? body.periodStart.trim() : null;
+    const periodEnd = typeof body.periodEnd === 'string' ? body.periodEnd.trim() : null;
+    const sellOut = (body.sellOutPercentage !== undefined && body.sellOutPercentage !== null && body.sellOutPercentage !== '')
+      ? Number(body.sellOutPercentage) : null;
+    const manualEval = (body.manualEvaluation && typeof body.manualEvaluation === 'object')
+      ? body.manualEvaluation as Record<string, unknown> : null;
+    const openQC = manualEval?.openQualityCases !== undefined ? (manualEval.openQualityCases === null || manualEval.openQualityCases === '' ? null : Number(manualEval.openQualityCases)) : null;
+    const closedQC = manualEval?.closedQualityCases !== undefined ? (manualEval.closedQualityCases === null || manualEval.closedQualityCases === '' ? null : Number(manualEval.closedQualityCases)) : null;
+    const billingInc = manualEval?.billingIncidents !== undefined ? (manualEval.billingIncidents === null || manualEval.billingIncidents === '' ? null : Number(manualEval.billingIncidents)) : null;
+    const returnInc = manualEval?.returnIncidents !== undefined ? (manualEval.returnIncidents === null || manualEval.returnIncidents === '' ? null : Number(manualEval.returnIncidents)) : null;
+    const criticality = manualEval ? (typeof manualEval.criticalityLevel === 'string' ? manualEval.criticalityLevel : null) : null;
+
+    const isFullUpdate = !!(supplierId || periodType || periodStart || periodEnd || body.sellOutPercentage !== undefined || manualEval);
+
+    if (isFullUpdate && supplierId) {
+      // Recalculate snapshot with new values
+      const period = periodType && periodStart && periodEnd
+        ? { type: periodType as 'mensual' | 'trimestral' | 'primer_semestre' | 'segundo_semestre', start: periodStart, end: periodEnd }
+        : null;
+      const manualInputs: ManualEvaluationInputs = {
+        openQualityCases: openQC,
+        closedQualityCases: closedQC,
+        billingIncidents: billingInc,
+        returnIncidents: returnInc,
+        criticalityLevel: criticality,
+      };
+      let snapshot: Awaited<ReturnType<EvaluationsService['buildSnapshot']>> | null = null;
+      if (period) {
+        try {
+          snapshot = await this.buildSnapshot(this.dataSource, supplierId, period, sellOut, manualInputs);
+        } catch {
+          snapshot = null;
+        }
+      }
+      const manualCalc = snapshot ? snapshot.manualEvaluation as ReturnType<typeof calculateManualEvaluation> : null;
+      const newScore = manualCalc ? manualCalc.finalScore : null;
+      const newStatus = snapshot && newScore !== null ? (snapshot.dataPending ? 'draft' : 'published') : 'draft';
+
+      await this.dataSource.query(
+        `UPDATE evaluations
+         SET supplier_id = COALESCE($2::uuid, supplier_id),
+             period_type = COALESCE($3::text, period_type),
+             period_start = COALESCE($4::date, period_start),
+             period_end = COALESCE($5::date, period_end),
+             score = COALESCE($6::numeric, score),
+             status = COALESCE($7::text, status),
+             comments = COALESCE($8::text, comments),
+             supplier_response_status = CASE WHEN $9::boolean THEN NULL ELSE supplier_response_status END,
+             supplier_response_text = CASE WHEN $9::boolean THEN NULL ELSE supplier_response_text END,
+             updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [id, supplierId || null, periodType || null, periodStart || null, periodEnd || null,
+         newScore, newStatus, typeof body.comments === 'string' ? body.comments.trim() : notes, resetReview],
+      );
+      if (snapshot) {
+        if (manualEval) {
+          const ot = manualEval.onTimeRate !== undefined && manualEval.onTimeRate !== null && manualEval.onTimeRate !== '' ? Number(manualEval.onTimeRate) : null;
+          const inf = manualEval.inFullRate !== undefined && manualEval.inFullRate !== null && manualEval.inFullRate !== '' ? Number(manualEval.inFullRate) : null;
+          if (ot !== null && Number.isFinite(ot)) {
+            (snapshot.manualEvaluation as Record<string, unknown>).onTimeRate = ot;
+            if (snapshot.otif) (snapshot.otif as Record<string, unknown>).onTimeRate = ot / 100;
+          }
+          if (inf !== null && Number.isFinite(inf)) {
+            (snapshot.manualEvaluation as Record<string, unknown>).inFullRate = inf;
+            if (snapshot.otif) (snapshot.otif as Record<string, unknown>).inFullRate = inf / 100;
+          }
+          if (ot !== null && inf !== null && Number.isFinite(ot) && Number.isFinite(inf) && snapshot.otif) {
+            (snapshot.otif as Record<string, unknown>).otif = (ot / 100) * (inf / 100);
+            const me = snapshot.manualEvaluation as Record<string, unknown>;
+            const otifPct = ((ot / 100) * (inf / 100)) * 100;
+            const incPct = Number(me.incidentPercentage ?? 0);
+            const calcScore = Number(Math.max(0, Math.min(100, otifPct - incPct)).toFixed(1));
+            const cls = calcScore >= 90 ? 'A · Excelente' : calcScore >= 75 ? 'B · Bueno' : calcScore >= 60 ? 'C · Regular' : 'D · Crítico';
+            const act = calcScore >= 90 ? 'Mantener desempeño' : calcScore >= 75 ? 'Seguimiento preventivo' : 'Plan de acción correctivo';
+            me.finalScore = calcScore;
+            me.classification = cls;
+            me.action = act;
+            (snapshot as Record<string, unknown>).finalScore = calcScore;
+            (snapshot as Record<string, unknown>).dataPending = false;
+            (snapshot as Record<string, unknown>).evaluationStatus = 'published';
+            await this.dataSource.query(`UPDATE evaluations SET score = $2::numeric, status = 'published', updated_at = NOW() WHERE id = $1::uuid`, [id, calcScore]);
+          }
+        }
+        try {
+          await this.dataSource.query(`DELETE FROM evaluation_criteria WHERE evaluation_id = $1::uuid`, [id]);
+          await this.saveCriteria(this.dataSource.manager, id, snapshot, JSON.stringify(snapshot));
+        } catch { /* ignore criteria update error */ }
+      }
+      if (Array.isArray(body.commitments)) {
+        try {
+          const parsedCommitments = parseCommitments(body.commitments);
+          await this.dataSource.query(`DELETE FROM evaluation_commitments WHERE evaluation_id = $1::uuid`, [id]);
+          for (const commitment of parsedCommitments) {
+            const inserted = (await this.dataSource.query(
+              `INSERT INTO supplier_commitments
+                (supplier_id, category, title, status, submitted_at, created_at, updated_at)
+               VALUES ($1, $2, $3, 'submitted', NOW(), NOW(), NOW())
+               RETURNING id`,
+              [supplierId, CATEGORY_DB_VALUE[commitment.category], commitment.title],
+            )) as Array<{ id: string }>;
+            await this.dataSource.query(
+              `INSERT INTO evaluation_commitments (evaluation_id, commitment_id) VALUES ($1, $2)`,
+              [id, inserted[0].id],
+            );
+          }
+        } catch { /* ignore commitment update error */ }
+      }
+      if (body.signers && typeof body.signers === 'object') {
+        const previousSignatures = (await this.dataSource.query(
+          `SELECT signature_file_path
+           FROM evaluation_signatures
+           WHERE evaluation_id = $1::uuid`,
+          [id],
+        )) as Array<{ signature_file_path: string | null }>;
+        const parsedSigners = parseSigners(body.signers);
+        const preparedSigners = await this.writeSignatures(id, parsedSigners);
+        try {
+          await this.dataSource.transaction(async (manager) => {
+            await manager.query(
+              `DELETE FROM evaluation_signatures WHERE evaluation_id = $1::uuid`,
+              [id],
+            );
+            for (const [index, signer] of preparedSigners.entries()) {
+              await manager.query(
+                `INSERT INTO evaluation_signatures
+                  (evaluation_id, signer_name, signer_role, signature_file_path, signature_order)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [id, signer.name, `${signer.role} · ${signer.company}`, signer.filePath, index + 1],
+              );
+            }
+          });
+        } catch (error) {
+          await this.removeSignatureFiles(
+            id,
+            preparedSigners.map((signer) => signer.filePath),
+          );
+          throw error;
+        }
+        await this.removeSignatureFiles(
+          id,
+          previousSignatures.map((signer) => signer.signature_file_path),
+        );
+      }
+    } else {
+      await this.dataSource.query(
+        `UPDATE evaluations
+         SET comments = COALESCE($2::text, comments),
+             supplier_response_status = CASE WHEN $3::boolean THEN NULL ELSE supplier_response_status END,
+             supplier_response_text = CASE WHEN $3::boolean THEN NULL ELSE supplier_response_text END,
+             updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [id, typeof body.comments === 'string' ? body.comments.trim() : notes, resetReview],
+      );
+    }
+    return this.getEvaluation(id, user);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new BadRequestException(`Error al actualizar evaluación: ${msg}`);
+    }
   }
 
   async createEvaluation(user: PortalAuthUser, value: unknown): Promise<Record<string, unknown>> {
@@ -585,6 +956,22 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       sellOut,
       manualEvaluation,
     );
+    const rawManual = isRecord(value.manualEvaluation) ? value.manualEvaluation : null;
+    if (rawManual) {
+      const ot = rawManual.onTimeRate !== undefined && rawManual.onTimeRate !== null && rawManual.onTimeRate !== '' ? Number(rawManual.onTimeRate) : null;
+      const inf = rawManual.inFullRate !== undefined && rawManual.inFullRate !== null && rawManual.inFullRate !== '' ? Number(rawManual.inFullRate) : null;
+      if (ot !== null && Number.isFinite(ot)) {
+        (snapshot.manualEvaluation as Record<string, unknown>).onTimeRate = ot;
+        if (snapshot.otif) (snapshot.otif as Record<string, unknown>).onTimeRate = ot / 100;
+      }
+      if (inf !== null && Number.isFinite(inf)) {
+        (snapshot.manualEvaluation as Record<string, unknown>).inFullRate = inf;
+        if (snapshot.otif) (snapshot.otif as Record<string, unknown>).inFullRate = inf / 100;
+      }
+      if (ot !== null && inf !== null && Number.isFinite(ot) && Number.isFinite(inf) && snapshot.otif) {
+        (snapshot.otif as Record<string, unknown>).otif = (ot / 100) * (inf / 100);
+      }
+    }
     const preparedSigners = await this.writeSignatures(evaluationId, signers);
     const snapshotJson = JSON.stringify(snapshot);
 
@@ -666,7 +1053,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     const rows = (await this.dataSource.query(
       `SELECT e.id, e.supplier_id, s.name AS supplier_name, e.period_type,
               e.period_start, e.period_end, e.evaluation_date, e.reported_by,
-              e.score, e.status, e.created_at, e.supplier_response_status,
+              e.score, e.status, e.created_at, e.updated_at, e.supplier_response_status,
               e.supplier_response_text, e.supplier_response_signer_name,
               e.supplier_response_at,
               EXISTS (SELECT 1 FROM evaluation_commitments ec WHERE ec.evaluation_id = e.id)
@@ -1003,8 +1390,11 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     const directory = join(this.filesRoot, evaluationId);
     const prepared: PreparedSigner[] = signers.map((signer, index) => ({
       ...signer,
-      filePath: signer.signatureData ? `${evaluationId}/${index + 1}.png` : null,
+      filePath: signer.signatureData
+        ? `${evaluationId}/${index + 1}-${randomUUID()}.png`
+        : null,
     }));
+    const writtenPaths: string[] = [];
     try {
       for (const signer of prepared) {
         if (!signer.signatureData || !signer.filePath) continue;
@@ -1013,14 +1403,30 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
           throw new BadRequestException('La ruta de la firma no es válida.');
         }
         await mkdir(directory, { recursive: true });
+        writtenPaths.push(signer.filePath);
         await writeFile(file, Buffer.from(signer.signatureData.split(',')[1], 'base64'), {
           flag: 'wx',
         });
       }
       return prepared;
     } catch (error) {
-      await rm(directory, { recursive: true, force: true });
+      await this.removeSignatureFiles(evaluationId, writtenPaths);
       throw error;
+    }
+  }
+
+  private async removeSignatureFiles(
+    evaluationId: string,
+    filePaths: Array<string | null>,
+  ): Promise<void> {
+    const directory = resolve(this.filesRoot, evaluationId);
+    for (const filePath of filePaths) {
+      if (!filePath) continue;
+      const file = resolve(this.filesRoot, filePath);
+      if (!file.startsWith(`${directory}\\`) && !file.startsWith(`${directory}/`)) {
+        throw new BadRequestException('La ruta de la firma no es válida.');
+      }
+      await rm(file, { force: true });
     }
   }
 
@@ -1035,7 +1441,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       return `data:image/png;base64,${data.toString('base64')}`;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        throw new InternalServerErrorException('No se encontró un archivo de firma registrado.');
+        return null;
       }
       throw error;
     }

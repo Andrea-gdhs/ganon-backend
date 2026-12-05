@@ -36,7 +36,30 @@ del portal.
 
 Aplica manualmente `migrations/20260603_add_received_item_id.sql` y
 `migrations/20261118_add_supplier_commitment_responses.sql` a la base de datos.
+Para órdenes y citas del portal, aplica también
+`migrations/20261123_add_initial_expected_delivery_date.sql` y
+`migrations/20261124_add_portal_appointment_bookings.sql` y
+`migrations/20261201_add_appointment_activity.sql` y
+`migrations/20261201_add_purchase_order_commitment_date_history.sql` y
+`migrations/20261201_add_provider_commitment_date_editing.sql` y
+`migrations/20261201_add_supplier_profile_address.sql` antes de iniciar el backend.
 El backend mantiene `synchronize: false` y no ejecuta migraciones al arrancar.
+La migración de actividad crea el historial de citas y notificaciones, y registra
+un evento inicial para las citas confirmadas o canceladas que ya existían; no puede
+reconstruir cambios de fecha anteriores. El proveedor puede reprogramar citas
+confirmadas a horarios disponibles; las solicitudes a horarios ocupados quedan
+registradas y se notifican a Compras, Administración y CEDIS. Las cancelaciones
+también quedan auditadas. El calendario de CEDIS consulta cambios automáticamente
+cada 30 segundos.
+Las reservas de horario de citas se comparten mediante PostgreSQL; los prerecibos
+y sus archivos adjuntos todavía se conservan en el almacenamiento local del navegador.
+La migración de fechas compromiso registra los cambios que ocurran a partir de su
+aplicación. Compras y Administración pueden consultarlos en el historial; el proveedor
+ve la fecha inicial y la actualizada en sus OCs, puede cambiar su compromiso desde
+la tabla y abrir el historial para ver cada cambio con su fecha y hora. Los cambios
+se notifican a Compras, Administración y CEDIS, y las sincronizaciones de NetSuite
+conservan la fecha de compromiso actualizada por el proveedor. No se pueden
+reconstruir cambios anteriores a la migración.
 Compras (incluidos los roles Keycloak `auxiliar` y `auxiliar_compras`) selecciona
 los compromisos al crear una evaluación. El proveedor puede aceptarlos con una
 firma digital y comentario, o solicitar una revisión; los borradores con
@@ -75,6 +98,9 @@ del proveedor; al cambiar el correo, se actualizan el correo y el nombre de
 usuario en Keycloak. La acción **Eliminar** es una desactivación lógica: se
 deshabilitan el proveedor y su cuenta de Keycloak sin borrar sus órdenes ni
 evaluaciones. El proveedor puede reactivarse desde el mismo módulo.
+El proveedor también puede consultar y editar su propio perfil desde **Mi perfil**;
+el domicilio guardado se incluye en el documento de orden de compra. El endpoint de
+perfil obtiene el proveedor desde la sesión autenticada y no permite elegir otro ID.
 
 ## Project setup
 

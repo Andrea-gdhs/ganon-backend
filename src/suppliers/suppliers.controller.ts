@@ -28,10 +28,32 @@ function requireAdmin(user: PortalAuthUser): void {
   }
 }
 
+function requireProviderSupplierId(user: PortalAuthUser): string {
+  if (user.role !== 'provider' || !user.supplierId) {
+    throw new ForbiddenException('Solo el proveedor autenticado puede consultar su perfil.');
+  }
+  return user.supplierId;
+}
+
 @Controller('suppliers')
 @UseGuards(KeycloakAuthGuard)
 export class SuppliersController {
   constructor(private readonly suppliersService: SuppliersService) {}
+
+  @Get('profile')
+  findProviderProfile(@Req() request: Request) {
+    return this.suppliersService.findProviderProfile(
+      requireProviderSupplierId(currentUser(request)),
+    );
+  }
+
+  @Patch('profile')
+  updateProviderProfile(@Req() request: Request, @Body() body: unknown) {
+    return this.suppliersService.updateProviderProfile(
+      requireProviderSupplierId(currentUser(request)),
+      body,
+    );
+  }
 
   @Get()
   findAll(@Req() request: Request) {
@@ -79,5 +101,43 @@ export class SuppliersController {
   ) {
     requireAdmin(currentUser(request));
     return this.suppliersService.updateNetSuiteVendorId(id, body);
+  }
+
+  @Patch(':id/rfc')
+  updateRfc(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
+    requireAdmin(currentUser(request));
+    return this.suppliersService.updateRfc(id, body);
+  }
+
+  @Get(':id/item-code-equivalences')
+  listItemCodeEquivalences(@Req() request: Request, @Param('id') id: string) {
+    requireAdmin(currentUser(request));
+    return this.suppliersService.listItemCodeEquivalences(id);
+  }
+
+  @Post(':id/item-code-equivalences')
+  createItemCodeEquivalence(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    const user = currentUser(request);
+    requireAdmin(user);
+    return this.suppliersService.createItemCodeEquivalence(id, body, user.subject || user.id);
+  }
+
+  @Patch(':id/item-code-equivalences/:equivalenceId/approve')
+  approveItemCodeEquivalence(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Param('equivalenceId') equivalenceId: string,
+  ) {
+    const user = currentUser(request);
+    requireAdmin(user);
+    return this.suppliersService.approveItemCodeEquivalence(
+      id,
+      equivalenceId,
+      user.subject || user.id,
+    );
   }
 }

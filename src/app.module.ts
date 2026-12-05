@@ -3,6 +3,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AppController } from './app.controller';
+import { AppointmentsModule } from './appointments/appointments.module';
 import { SuppliersModule } from './suppliers/suppliers.module';
 import { EvaluationsModule } from './evaluations/evaluations.module';
 import { N8nIntegrationModule } from './integrations/n8n-integration.module';
@@ -24,6 +25,7 @@ import { N8nIntegrationModule } from './integrations/n8n-integration.module';
       synchronize: false,
     }),
     SuppliersModule,
+    AppointmentsModule,
     EvaluationsModule,
     N8nIntegrationModule,
   ],

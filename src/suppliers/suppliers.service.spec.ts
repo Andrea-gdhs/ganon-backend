@@ -72,6 +72,100 @@ describe('SuppliersService', () => {
     );
   });
 
+  it('stores the supplier RFC in normalized form', async () => {
+    const id = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+    const supplier = { id, rfc: 'FLE001113KC9' };
+    dataSource.query.mockResolvedValueOnce([supplier]);
+
+    await expect(service.updateRfc(id, { rfc: ' fle001113kc9 ' }))
+      .resolves.toEqual(supplier);
+    expect(dataSource.query).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE suppliers'),
+      [id, 'FLE001113KC9'],
+    );
+  });
+
+  it('creates item-code equivalences as pending until an administrator approves them', async () => {
+    const id = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+    dataSource.query
+      .mockResolvedValueOnce([{ id }])
+      .mockResolvedValueOnce([{
+        id: 'equivalence-id',
+        supplier_item_code: 'FLEX-100',
+        ganon_item_code: 'GANON-100',
+        status: 'pending',
+      }]);
+
+    await expect(service.createItemCodeEquivalence(
+      id,
+      { supplierItemCode: ' FLEX-100 ', ganonItemCode: 'GANON-100' },
+      'admin-subject',
+    )).resolves.toMatchObject({ status: 'pending' });
+    expect(dataSource.query.mock.calls[1][1]).toEqual([
+      expect.any(String),
+      id,
+      'FLEX-100',
+      'FLEX-100',
+      'GANON-100',
+      'GANON-100',
+      'admin-subject',
+    ]);
+  });
+
+  it('records who approved a supplier item-code equivalence and when', async () => {
+    const supplierId = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+    const equivalenceId = 'b876aa54-673c-45ab-8c63-c06c267120d6';
+    dataSource.query.mockResolvedValueOnce([{
+      id: equivalenceId,
+      status: 'approved',
+      approved_by: 'admin-subject',
+    }]);
+
+    await expect(service.approveItemCodeEquivalence(
+      supplierId,
+      equivalenceId,
+      'admin-subject',
+    )).resolves.toMatchObject({ status: 'approved', approved_by: 'admin-subject' });
+    expect(dataSource.query).toHaveBeenCalledWith(
+      expect.stringContaining("SET status = 'approved'"),
+      [equivalenceId, supplierId, 'admin-subject'],
+    );
+  });
+
+  it('rejects attempts to edit NetSuite identity through the provider profile', async () => {
+    await expect(service.updateProviderProfile(
+      'f628b198-e7b2-46c1-b075-275e777ecf12',
+      { netsuiteVendorId: 'other-vendor' },
+    )).rejects.toThrow('El proveedor no puede cambiar su ID de NetSuite.');
+    expect(dataSource.query).not.toHaveBeenCalled();
+  });
+
+  it('saves the provider profile address while preserving its NetSuite vendor ID', async () => {
+    const id = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+    const supplier = {
+      id,
+      name: 'Proveedor de prueba',
+      email: 'proveedor@example.com',
+      phone: '5551234',
+      address: 'Domicilio anterior',
+      netsuite_vendor_id: 'NS-123',
+      active: true,
+    };
+    dataSource.query
+      .mockResolvedValueOnce([supplier])
+      .mockResolvedValueOnce([supplier])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ ...supplier, address: 'Domicilio actualizado' }]);
+
+    await expect(service.updateProviderProfile(id, { address: 'Domicilio actualizado' }))
+      .resolves.toMatchObject({ address: 'Domicilio actualizado' });
+    expect(dataSource.query).toHaveBeenLastCalledWith(
+      expect.stringContaining('UPDATE suppliers'),
+      [id, supplier.name, supplier.email, supplier.phone, 'Domicilio actualizado', 'NS-123'],
+    );
+  });
+
   it('permanently deletes an inactive supplier and its linked Keycloak user', async () => {
     const id = 'f628b198-e7b2-46c1-b075-275e777ecf12';
     const manager = { query: jest.fn() };

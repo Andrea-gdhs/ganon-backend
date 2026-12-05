@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
+import { randomUUID } from 'crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { KeycloakAdminService } from './keycloak-admin.service';
 
@@ -14,6 +15,7 @@ interface CreateSupplierInput {
   username: string;
   email: string | null;
   phone: string | null;
+  address: string | null;
   netsuiteVendorId: string | null;
   temporaryPassword: string;
 }
@@ -22,6 +24,7 @@ interface UpdateSupplierInput {
   name: string;
   email: string | null;
   phone: string | null;
+  address: string | null;
   netsuiteVendorId: string | null;
 }
 
@@ -30,6 +33,7 @@ interface SupplierRow {
   name: string;
   email: string | null;
   phone: string | null;
+  address: string | null;
   netsuite_vendor_id: string | null;
   active: boolean;
 }
@@ -52,6 +56,47 @@ function optionalText(value: unknown, label: string, maxLength: number): string 
     throw new BadRequestException(`${label} no puede exceder ${maxLength} caracteres.`);
   }
   return text || null;
+}
+
+function normalizeSupplierCode(value: string): string {
+  return value.normalize('NFKC').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function parseSupplierRfc(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new BadRequestException('El RFC del proveedor debe ser texto.');
+  }
+  const rfc = value.normalize('NFKC').trim().toUpperCase().replace(/[\s-]+/g, '');
+  if (!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/.test(rfc)) {
+    throw new BadRequestException('Ingresa un RFC válido de 12 o 13 caracteres.');
+  }
+  return rfc;
+}
+
+function parseItemCodeEquivalence(value: unknown): {
+  supplierItemCode: string;
+  ganonItemCode: string;
+} {
+  if (!isRecord(value)) {
+    throw new BadRequestException('Los datos de equivalencia no son válidos.');
+  }
+  const supplierItemCode = optionalText(
+    value.supplierItemCode,
+    'El código del proveedor',
+    200,
+  );
+  const ganonItemCode = optionalText(
+    value.ganonItemCode,
+    'El código Ganon',
+    200,
+  );
+  if (!supplierItemCode || !ganonItemCode) {
+    throw new BadRequestException('Indica el código del proveedor y el código Ganon.');
+  }
+  if (normalizeSupplierCode(supplierItemCode) === normalizeSupplierCode(ganonItemCode)) {
+    throw new BadRequestException('Los códigos ya coinciden; no requieren equivalencia.');
+  }
+  return { supplierItemCode, ganonItemCode };
 }
 
 function parseCreateSupplier(value: unknown): CreateSupplierInput {
@@ -84,6 +129,7 @@ function parseCreateSupplier(value: unknown): CreateSupplierInput {
     username,
     email,
     phone: optionalText(value.phone, 'El teléfono', 100),
+    address: optionalText(value.address, 'El domicilio', 1000),
     netsuiteVendorId: optionalText(value.netsuiteVendorId, 'El ID de NetSuite', 100),
     temporaryPassword,
   };
@@ -106,6 +152,7 @@ function parseUpdateSupplier(value: unknown): UpdateSupplierInput {
     name,
     email,
     phone: optionalText(value.phone, 'El teléfono', 100),
+    address: optionalText(value.address, 'El domicilio', 1000),
     netsuiteVendorId: optionalText(value.netsuiteVendorId, 'El ID de NetSuite', 100),
   };
 }
@@ -120,10 +167,46 @@ export class SuppliersService {
 
   async findAll(): Promise<Record<string, unknown>[]> {
     return (await this.dataSource.query(`
-      SELECT id, netsuite_vendor_id, name, email, phone, active
+      SELECT id, netsuite_vendor_id, name, email, phone, address, rfc, active
       FROM suppliers
       ORDER BY name ASC
     `)) as Record<string, unknown>[];
+  }
+
+  async findProviderProfile(supplierId: string): Promise<Record<string, unknown>> {
+    if (!isSupplierId(supplierId)) {
+      throw new BadRequestException('El ID interno del proveedor no es válido.');
+    }
+    const rows = (await this.dataSource.query(
+      `SELECT id, netsuite_vendor_id, name, email, phone, address, rfc, active
+       FROM suppliers WHERE id = $1`,
+      [supplierId],
+    )) as Array<Record<string, unknown>>;
+    if (!rows[0]) throw new NotFoundException('No se encontró el perfil del proveedor.');
+    return rows[0];
+  }
+
+  async updateProviderProfile(supplierId: string, value: unknown): Promise<Record<string, unknown>> {
+    if (!isSupplierId(supplierId)) {
+      throw new BadRequestException('El ID interno del proveedor no es válido.');
+    }
+    if (!isRecord(value)) {
+      throw new BadRequestException('Los datos del perfil no son válidos.');
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(value, 'netsuiteVendorId') ||
+      Object.prototype.hasOwnProperty.call(value, 'netsuite_vendor_id')
+    ) {
+      throw new BadRequestException('El proveedor no puede cambiar su ID de NetSuite.');
+    }
+    const existing = await this.findProviderProfile(supplierId);
+    return this.update(supplierId, {
+      name: Object.prototype.hasOwnProperty.call(value, 'name') ? value.name : existing.name,
+      email: Object.prototype.hasOwnProperty.call(value, 'email') ? value.email : existing.email,
+      phone: Object.prototype.hasOwnProperty.call(value, 'phone') ? value.phone : existing.phone,
+      address: Object.prototype.hasOwnProperty.call(value, 'address') ? value.address : existing.address,
+      netsuiteVendorId: existing.netsuite_vendor_id,
+    });
   }
 
   async create(value: unknown): Promise<Record<string, unknown>> {
@@ -153,14 +236,15 @@ export class SuppliersService {
       const supplier = await this.dataSource.transaction(async (manager) => {
         const rows = (await manager.query(
           `INSERT INTO suppliers
-             (netsuite_vendor_id, name, email, phone, active)
-           VALUES ($1, $2, $3, $4, TRUE)
-           RETURNING id, netsuite_vendor_id, name, email, phone, active`,
+             (netsuite_vendor_id, name, email, phone, address, active)
+           VALUES ($1, $2, $3, $4, $5, TRUE)
+           RETURNING id, netsuite_vendor_id, name, email, phone, address, active`,
           [
             input.netsuiteVendorId,
             input.name,
             input.email,
             input.phone,
+            input.address,
           ],
         )) as Array<Record<string, unknown>>;
         const createdSupplier = rows[0];
@@ -212,11 +296,124 @@ export class SuppliersService {
       `UPDATE suppliers
        SET netsuite_vendor_id = $2, updated_at = NOW()
        WHERE id = $1
-       RETURNING id, netsuite_vendor_id, name, email, phone, active`,
+       RETURNING id, netsuite_vendor_id, name, email, phone, address, active`,
       [id, netsuiteVendorId],
     )) as Array<Record<string, unknown>>;
     if (!rows[0]) throw new NotFoundException('No se encontró el proveedor.');
     return rows[0];
+  }
+
+  async updateRfc(id: string, value: unknown): Promise<Record<string, unknown>> {
+    if (!isSupplierId(id)) {
+      throw new BadRequestException('El ID interno del proveedor no es válido.');
+    }
+    if (!isRecord(value) || !Object.prototype.hasOwnProperty.call(value, 'rfc')) {
+      throw new BadRequestException('Indica el RFC del proveedor.');
+    }
+    const rfc = parseSupplierRfc(value.rfc);
+    const rows = (await this.dataSource.query(
+      `UPDATE suppliers
+       SET rfc = $2, updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, netsuite_vendor_id, name, email, phone, address, rfc, active`,
+      [id, rfc],
+    )) as Array<Record<string, unknown>>;
+    if (!rows[0]) throw new NotFoundException('No se encontró el proveedor.');
+    return rows[0];
+  }
+
+  async listItemCodeEquivalences(id: string): Promise<Record<string, unknown>[]> {
+    if (!isSupplierId(id)) {
+      throw new BadRequestException('El ID interno del proveedor no es válido.');
+    }
+    const supplier = (await this.dataSource.query(
+      `SELECT id FROM suppliers WHERE id = $1::uuid`,
+      [id],
+    )) as Array<{ id: string }>;
+    if (!supplier[0]) throw new NotFoundException('No se encontró el proveedor.');
+    return (await this.dataSource.query(
+      `SELECT id, supplier_id, supplier_item_code, ganon_item_code, status,
+              created_by, created_at, approved_by, approved_at
+       FROM supplier_item_code_equivalences
+       WHERE supplier_id = $1::uuid
+       ORDER BY created_at DESC, id`,
+      [id],
+    )) as Array<Record<string, unknown>>;
+  }
+
+  async createItemCodeEquivalence(
+    id: string,
+    value: unknown,
+    actor: string,
+  ): Promise<Record<string, unknown>> {
+    if (!isSupplierId(id)) {
+      throw new BadRequestException('El ID interno del proveedor no es válido.');
+    }
+    const input = parseItemCodeEquivalence(value);
+    const supplier = (await this.dataSource.query(
+      `SELECT id FROM suppliers WHERE id = $1::uuid`,
+      [id],
+    )) as Array<{ id: string }>;
+    if (!supplier[0]) throw new NotFoundException('No se encontró el proveedor.');
+
+    try {
+      const rows = (await this.dataSource.query(
+        `INSERT INTO supplier_item_code_equivalences
+           (id, supplier_id, supplier_item_code, supplier_item_code_normalized,
+            ganon_item_code, ganon_item_code_normalized, status, created_by)
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'pending', $7)
+         RETURNING id, supplier_id, supplier_item_code, ganon_item_code,
+                   status, created_by, created_at, approved_by, approved_at`,
+        [
+          randomUUID(),
+          id,
+          input.supplierItemCode,
+          normalizeSupplierCode(input.supplierItemCode),
+          input.ganonItemCode,
+          normalizeSupplierCode(input.ganonItemCode),
+          actor,
+        ],
+      )) as Array<Record<string, unknown>>;
+      if (!rows[0]) {
+        throw new InternalServerErrorException('No se pudo guardar la equivalencia del artículo.');
+      }
+      return rows[0];
+    } catch (error) {
+      if (isRecord(error) && error.code === '23505') {
+        throw new ConflictException('Esa equivalencia ya está registrada para el proveedor.');
+      }
+      throw error;
+    }
+  }
+
+  async approveItemCodeEquivalence(
+    supplierId: string,
+    equivalenceId: string,
+    actor: string,
+  ): Promise<Record<string, unknown>> {
+    if (!isSupplierId(supplierId) || !isSupplierId(equivalenceId)) {
+      throw new BadRequestException('El ID de proveedor o equivalencia no es válido.');
+    }
+    const rows = (await this.dataSource.query(
+      `UPDATE supplier_item_code_equivalences
+       SET status = 'approved', approved_by = $3, approved_at = NOW()
+       WHERE id = $1::uuid AND supplier_id = $2::uuid AND status = 'pending'
+       RETURNING id, supplier_id, supplier_item_code, ganon_item_code,
+                 status, created_by, created_at, approved_by, approved_at`,
+      [equivalenceId, supplierId, actor],
+    )) as Array<Record<string, unknown>>;
+    if (rows[0]) return rows[0];
+
+    const existing = (await this.dataSource.query(
+      `SELECT id, supplier_id, supplier_item_code, ganon_item_code,
+              status, created_by, created_at, approved_by, approved_at
+       FROM supplier_item_code_equivalences
+       WHERE id = $1::uuid AND supplier_id = $2::uuid`,
+      [equivalenceId, supplierId],
+    )) as Array<Record<string, unknown>>;
+    if (!existing[0]) throw new NotFoundException('No se encontró la equivalencia del proveedor.');
+    if (existing[0].status === 'approved') return existing[0];
+    throw new ConflictException('La equivalencia no se puede aprobar en su estado actual.');
   }
 
   async update(id: string, value: unknown): Promise<Record<string, unknown>> {
@@ -225,7 +422,7 @@ export class SuppliersService {
     }
     const input = parseUpdateSupplier(value);
     const existingRows = (await this.dataSource.query(
-      `SELECT id, name, email, phone, netsuite_vendor_id, active
+      `SELECT id, name, email, phone, address, netsuite_vendor_id, active
        FROM suppliers WHERE id = $1`,
       [id],
     )) as SupplierRow[];
@@ -273,15 +470,16 @@ export class SuppliersService {
     try {
       const rows = (await this.dataSource.query(
         `UPDATE suppliers
-         SET name = $2, email = $3, phone = $4,
-             netsuite_vendor_id = $5, updated_at = NOW()
+         SET name = $2, email = $3, phone = $4, address = $5,
+             netsuite_vendor_id = $6, updated_at = NOW()
          WHERE id = $1
-         RETURNING id, netsuite_vendor_id, name, email, phone, active`,
+         RETURNING id, netsuite_vendor_id, name, email, phone, address, active`,
         [
           id,
           input.name,
           input.email,
           input.phone,
+          input.address,
           input.netsuiteVendorId,
         ],
       )) as Array<Record<string, unknown>>;
@@ -334,7 +532,7 @@ export class SuppliersService {
           `UPDATE suppliers
            SET active = $2, updated_at = NOW()
            WHERE id = $1
-           RETURNING id, netsuite_vendor_id, name, email, phone, active`,
+           RETURNING id, netsuite_vendor_id, name, email, phone, address, active`,
           [id, active],
         )) as Array<Record<string, unknown>>;
         if (!rows[0]) throw new NotFoundException('No se encontró el proveedor.');
@@ -457,7 +655,7 @@ export class SuppliersService {
 
   private async getById(id: string): Promise<Record<string, unknown>> {
     const rows = (await this.dataSource.query(
-      `SELECT id, netsuite_vendor_id, name, email, phone, active
+      `SELECT id, netsuite_vendor_id, name, email, phone, address, active
        FROM suppliers WHERE id = $1`,
       [id],
     )) as Array<Record<string, unknown>>;

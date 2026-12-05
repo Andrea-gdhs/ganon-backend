@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Patch,
   ForbiddenException,
   Get,
   Param,
@@ -67,8 +68,25 @@ export class EvaluationsController {
       return this.evaluations.getPortalOrders(user.supplierId);
     }
 
-    requireBuyerOrAdmin(user);
+    requireSupplierCatalogAccess(user);
     return this.evaluations.getPortalOrders();
+  }
+
+  @Get('commitment-history')
+  getCommitmentDateHistory(
+    @Req() request: Request,
+    @Query('orderNumber') orderNumber?: string,
+  ) {
+    return this.evaluations.getCommitmentDateHistory(currentUser(request), orderNumber);
+  }
+
+  @Patch('orders/commitment-date')
+  updateProviderCommitmentDate(@Req() request: Request, @Body() body: unknown) {
+    const user = currentUser(request);
+    if (user.role !== 'provider') {
+      throw new ForbiddenException('Solo el proveedor asignado puede cambiar la fecha compromiso.');
+    }
+    return this.evaluations.updateProviderCommitmentDate(user, body);
   }
 
   @Get('suppliers/:supplierId/orders')
@@ -118,6 +136,13 @@ export class EvaluationsController {
     const user = currentUser(request);
     if (user.role !== 'provider') requireBuyerOrAdmin(user);
     return this.evaluations.getEvaluation(id, user);
+  }
+
+  @Patch(':id')
+  update(@Req() request: Request, @Param('id') id: string, @Body() body: unknown) {
+    const user = currentUser(request);
+    requireBuyerOrAdmin(user);
+    return this.evaluations.updateEvaluation(user, id, body);
   }
 
   @Post(':id/commitment-response')
