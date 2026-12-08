@@ -140,4 +140,21 @@ export class SuppliersController {
       user.subject || user.id,
     );
   }
+
+  @Patch(':id/item-code-equivalences/:equivalenceId/reject')
+  rejectItemCodeEquivalence(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Param('equivalenceId') equivalenceId: string,
+    @Body() body: unknown,
+  ) {
+    const user = currentUser(request);
+    requireAdmin(user);
+    return this.suppliersService.rejectItemCodeEquivalence(
+      id,
+      equivalenceId,
+      user.subject || user.id,
+      body,
+    );
+  }
 }

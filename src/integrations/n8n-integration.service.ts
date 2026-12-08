@@ -42,8 +42,16 @@ interface PurchaseOrderInput {
 
 interface PurchaseOrderStatusLineUpdateInput {
   lineId: string | null;
+  lineNumber: number | null;
   itemId: string | null;
+  itemName: string | null;
+  description: string | null;
+  unit: string | null;
+  quantityOrdered: number | null;
   quantityReceived: number;
+  unitPrice: number | null;
+  amount: number | null;
+  syncedAt: string | null;
 }
 
 interface PurchaseOrderStatusUpdateInput {
@@ -55,6 +63,7 @@ interface PurchaseOrderStatusUpdateInput {
     | 'pending'
     | 'delivered'
     | 'received_pending_billing';
+  syncedAt?: string | null;
   lines?: PurchaseOrderStatusLineUpdateInput[];
 }
 
@@ -202,14 +211,38 @@ function parsePurchaseOrderStatusUpdates(
         }
         const lineIdRaw = firstPresent(rawLine.lineId, rawLine.netsuiteLineId, rawLine['ID de línea']);
         const itemIdRaw = firstPresent(rawLine.itemId, rawLine.item_id, rawLine.item, rawLine['Artículo']);
+        const itemNameRaw = firstPresent(rawLine.itemName, rawLine.item_name, rawLine.sku, rawLine['Artículo']);
         const lineId = lineIdRaw !== undefined ? String(lineIdRaw).trim() : null;
         const itemId = itemIdRaw !== undefined ? String(itemIdRaw).trim() : null;
-        if (!lineId && !itemId) continue;
-        lines.push({ lineId, itemId, quantityReceived: qty });
+        const itemName = itemNameRaw !== undefined ? String(itemNameRaw).trim() : itemId;
+        if (!lineId && !itemId && !itemName) continue;
+        const lineNumRaw = firstPresent(rawLine.lineNumber, rawLine.line_number);
+        const qtyOrdRaw = firstPresent(rawLine.quantityOrdered, rawLine.quantity_ordered, rawLine['Cantidad Ordenada']);
+        const unitPriceRaw = firstPresent(rawLine.unitPrice, rawLine.unit_price, rawLine['Precio unitario']);
+        const amountRaw = firstPresent(rawLine.amount, rawLine['Importe Ordenado'], rawLine['Importe']);
+        const descRaw = firstPresent(rawLine.description, rawLine['Descripción']);
+        const unitRaw = firstPresent(rawLine.unit, rawLine.units, rawLine['Unidad']);
+        const lineSyncedRaw = firstPresent(rawLine.syncedAt, rawLine.updatedAt, rawLine.lastModifiedDate);
+        lines.push({
+          lineId,
+          lineNumber: lineNumRaw !== undefined && Number.isFinite(Number(lineNumRaw)) ? Number(lineNumRaw) : null,
+          itemId,
+          itemName,
+          description: descRaw !== undefined ? String(descRaw).trim() : null,
+          unit: unitRaw !== undefined ? String(unitRaw).trim() : null,
+          quantityOrdered: qtyOrdRaw !== undefined && Number.isFinite(Number(qtyOrdRaw)) ? Number(qtyOrdRaw) : null,
+          quantityReceived: qty,
+          unitPrice: unitPriceRaw !== undefined && Number.isFinite(Number(unitPriceRaw)) ? Number(unitPriceRaw) : null,
+          amount: amountRaw !== undefined && Number.isFinite(Number(amountRaw)) ? Number(amountRaw) : null,
+          syncedAt: lineSyncedRaw !== undefined ? String(lineSyncedRaw).trim() : null,
+        });
       }
     }
 
-    return { vendorId, orderNumber, status, ...(lines ? { lines } : {}) };
+    const orderSyncedRaw = firstPresent(item.syncedAt, item.updatedAt, item.lastModifiedDate);
+    const syncedAt = orderSyncedRaw !== undefined ? String(orderSyncedRaw).trim() : null;
+
+    return { vendorId, orderNumber, status, ...(syncedAt ? { syncedAt } : {}), ...(lines ? { lines } : {}) };
   });
 }
 
@@ -970,46 +1003,156 @@ export class N8nIntegrationService {
           [order.id, update.status],
         );
 
+        let linesInserted = 0;
         let linesUpdated = 0;
         let linesSkipped = 0;
         const skippedDetails: Array<RecordData> = [];
         if (update.lines && update.lines.length > 0) {
           for (const line of update.lines) {
-            const matchedLines = (await manager.query(
-              line.lineId
-                ? `SELECT id FROM public.purchase_order_lines WHERE purchase_order_id = $1 AND netsuite_line_id = $2`
-                : `SELECT id FROM public.purchase_order_lines
-                   WHERE purchase_order_id = $1
-                     AND (
-                       UPPER(BTRIM(COALESCE(item_id, ''))) = UPPER(BTRIM($2))
-                       OR UPPER(BTRIM(COALESCE(item_name, ''))) = UPPER(BTRIM($2))
-                       OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(item_name, ''))), '^.*:\\s*', '') = UPPER(BTRIM($2))
-                     )`,
-              [order.id, line.lineId ?? line.itemId],
-            )) as Array<{ id: string }>;
+            const itemNeedle = (line.itemId ?? line.itemName ?? '')
+              .trim()
+              .toUpperCase()
+              .replace(/^.*:\s*/, '');
+            let matchedLines = line.lineId
+              ? ((await manager.query(
+                  `SELECT id, quantity_received, updated_at FROM public.purchase_order_lines
+                   WHERE purchase_order_id = $1 AND netsuite_line_id = $2`,
+                  [order.id, line.lineId],
+                )) as Array<{ id: string; quantity_received: string | number | null; updated_at?: string | Date | null }>)
+              : [];
 
-            if (matchedLines.length !== 1) {
+            // Fallback to unambiguous historical SYN- line only if no exact netsuite_line_id match
+            if (matchedLines.length === 0 && itemNeedle) {
+              matchedLines = (await manager.query(
+                `SELECT id, quantity_received, updated_at FROM public.purchase_order_lines
+                 WHERE purchase_order_id = $1
+                   AND netsuite_line_id LIKE 'SYN-%'
+                   AND (
+                     UPPER(BTRIM(COALESCE(item_id, ''))) = $2
+                     OR UPPER(BTRIM(COALESCE(item_name, ''))) = $2
+                     OR REGEXP_REPLACE(UPPER(BTRIM(COALESCE(item_name, ''))), '^.*:\\s*', '') = $2
+                   )
+                   AND ($3::numeric IS NULL OR quantity_ordered = $3::numeric)`,
+                [order.id, itemNeedle, line.quantityOrdered],
+              )) as Array<{ id: string; quantity_received: string | number | null; updated_at?: string | Date | null }>;
+            }
+
+            if (matchedLines.length > 1) {
               linesSkipped += 1;
               skippedDetails.push({
                 ...(line.lineId ? { lineId: line.lineId } : {}),
                 ...(line.itemId ? { itemId: line.itemId } : {}),
-                reason:
-                  matchedLines.length === 0
-                    ? 'line_not_found'
-                    : 'ambiguous_multiple_lines',
+                reason: 'ambiguous_multiple_lines',
                 matchCount: matchedLines.length,
               });
               continue;
             }
 
+            if (matchedLines.length === 1) {
+              const incomingTs = Date.parse(line.syncedAt ?? update.syncedAt ?? '');
+              const currentTs = matchedLines[0].updated_at
+                ? new Date(matchedLines[0].updated_at).getTime()
+                : NaN;
+              if (Number.isFinite(incomingTs) && Number.isFinite(currentTs) && incomingTs < currentTs) {
+                linesSkipped += 1;
+                skippedDetails.push({
+                  ...(line.lineId ? { lineId: line.lineId } : {}),
+                  ...(line.itemId ? { itemId: line.itemId } : {}),
+                  reason: 'stale_snapshot_ignored',
+                });
+                continue;
+              }
+
+              const resolvedUnitPrice =
+                line.unitPrice !== null && Number.isFinite(line.unitPrice) && line.unitPrice >= 0
+                  ? line.unitPrice
+                  : line.amount !== null &&
+                      Number.isFinite(line.amount) &&
+                      line.amount >= 0 &&
+                      line.quantityOrdered !== null &&
+                      line.quantityOrdered > 0
+                    ? Number((line.amount / line.quantityOrdered).toFixed(4))
+                    : null;
+
+              await manager.query(
+                `UPDATE public.purchase_order_lines
+                 SET quantity_received = $2,
+                     unit_price = COALESCE(unit_price, $3::numeric),
+                     updated_at = NOW()
+                 WHERE id = $1`,
+                [matchedLines[0].id, line.quantityReceived, resolvedUnitPrice],
+              );
+              linesUpdated += 1;
+              continue;
+            }
+
+            // Missing line: require real NetSuite lineId and quantityOrdered (never insert solely by itemId/quantityOrdered).
+            if (!line.lineId || line.lineId.startsWith('SYN-') || line.quantityOrdered === null) {
+              linesSkipped += 1;
+              skippedDetails.push({
+                ...(line.lineId ? { lineId: line.lineId } : {}),
+                ...(line.itemId ? { itemId: line.itemId } : {}),
+                reason: !line.lineId || line.lineId.startsWith('SYN-')
+                  ? 'missing_netsuite_line_id'
+                  : 'insufficient_line_data',
+              });
+              continue;
+            }
+
+            const resolvedUnitPrice =
+              line.unitPrice !== null && Number.isFinite(line.unitPrice) && line.unitPrice >= 0
+                ? line.unitPrice
+                : line.amount !== null &&
+                    Number.isFinite(line.amount) &&
+                    line.amount >= 0 &&
+                    line.quantityOrdered > 0
+                  ? Number((line.amount / line.quantityOrdered).toFixed(4))
+                  : null;
+
             await manager.query(
-              `UPDATE public.purchase_order_lines
-               SET quantity_received = $2,
-                   updated_at = NOW()
-               WHERE id = $1`,
-              [matchedLines[0].id, line.quantityReceived],
+              `INSERT INTO public.purchase_order_lines (
+                 purchase_order_id,
+                 netsuite_line_id,
+                 line_number,
+                 item_id,
+                 item_name,
+                 description,
+                 quantity_ordered,
+                 quantity_received,
+                 unit,
+                 unit_price,
+                 amount
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8::numeric, $9, $10::numeric, $11::numeric)
+               ON CONFLICT (purchase_order_id, netsuite_line_id) DO NOTHING`,
+              [
+                order.id,
+                line.lineId,
+                line.lineNumber,
+                line.itemId,
+                line.itemName ?? line.itemId,
+                line.description,
+                line.quantityOrdered,
+                line.quantityReceived,
+                line.unit,
+                resolvedUnitPrice,
+                line.amount,
+              ],
             );
-            linesUpdated += 1;
+            linesInserted += 1;
+          }
+
+          if (linesInserted > 0 || linesUpdated > 0) {
+            await manager.query(
+              `UPDATE public.purchase_orders
+               SET total_amount = COALESCE(
+                 (SELECT SUM(amount) FROM public.purchase_order_lines WHERE purchase_order_id = $1 AND amount IS NOT NULL),
+                 total_amount
+               ),
+               updated_at = NOW()
+               WHERE id = $1`,
+              [order.id],
+            );
           }
         }
 
@@ -1020,6 +1163,7 @@ export class N8nIntegrationService {
           updated: true,
           ...(update.lines
             ? {
+                linesInserted,
                 linesUpdated,
                 linesSkipped,
                 ...(skippedDetails.length > 0 ? { skippedDetails } : {}),

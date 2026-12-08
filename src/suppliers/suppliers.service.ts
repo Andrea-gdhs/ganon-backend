@@ -394,11 +394,57 @@ export class SuppliersService {
     if (!isSupplierId(supplierId) || !isSupplierId(equivalenceId)) {
       throw new BadRequestException('El ID de proveedor o equivalencia no es válido.');
     }
+    const currentRows = (await this.dataSource.query(
+      `SELECT id, supplier_id, supplier_item_code, supplier_item_code_normalized,
+              ganon_item_code, ganon_item_code_normalized, status,
+              unit_conversion_factor
+       FROM supplier_item_code_equivalences
+       WHERE id = $1::uuid AND supplier_id = $2::uuid`,
+      [equivalenceId, supplierId],
+    )) as Array<{
+      id: string;
+      supplier_item_code_normalized: string;
+      ganon_item_code_normalized: string;
+      status: string;
+      unit_conversion_factor: string | number | null;
+    }>;
+    if (!currentRows[0]) throw new NotFoundException('No se encontró la equivalencia del proveedor.');
+    if (currentRows[0].status === 'rejected') {
+      throw new ConflictException('No se puede aprobar una equivalencia que ya fue rechazada.');
+    }
+    if (
+      currentRows[0].unit_conversion_factor !== null &&
+      currentRows[0].unit_conversion_factor !== undefined &&
+      Number(currentRows[0].unit_conversion_factor) <= 0
+    ) {
+      throw new BadRequestException('El factor de conversión debe ser mayor que cero.');
+    }
+    const conflicts = (await this.dataSource.query(
+      `SELECT id
+       FROM supplier_item_code_equivalences
+       WHERE supplier_id = $1::uuid
+         AND supplier_item_code_normalized = $2
+         AND ganon_item_code_normalized <> $3
+         AND status = 'approved'
+       LIMIT 1`,
+      [
+        supplierId,
+        currentRows[0].supplier_item_code_normalized,
+        currentRows[0].ganon_item_code_normalized,
+      ],
+    )) as Array<{ id: string }>;
+    if (conflicts.length > 0) {
+      throw new ConflictException(
+        'Ya existe una equivalencia aprobada contradictoria para este proveedor y código.',
+      );
+    }
+
     const rows = (await this.dataSource.query(
       `UPDATE supplier_item_code_equivalences
        SET status = 'approved', approved_by = $3, approved_at = NOW()
        WHERE id = $1::uuid AND supplier_id = $2::uuid AND status = 'pending'
        RETURNING id, supplier_id, supplier_item_code, ganon_item_code,
+                 supplier_unit, ganon_unit, unit_conversion_factor,
                  status, created_by, created_at, approved_by, approved_at`,
       [equivalenceId, supplierId, actor],
     )) as Array<Record<string, unknown>>;
@@ -406,6 +452,7 @@ export class SuppliersService {
 
     const existing = (await this.dataSource.query(
       `SELECT id, supplier_id, supplier_item_code, ganon_item_code,
+              supplier_unit, ganon_unit, unit_conversion_factor,
               status, created_by, created_at, approved_by, approved_at
        FROM supplier_item_code_equivalences
        WHERE id = $1::uuid AND supplier_id = $2::uuid`,
@@ -414,6 +461,48 @@ export class SuppliersService {
     if (!existing[0]) throw new NotFoundException('No se encontró la equivalencia del proveedor.');
     if (existing[0].status === 'approved') return existing[0];
     throw new ConflictException('La equivalencia no se puede aprobar en su estado actual.');
+  }
+
+  async rejectItemCodeEquivalence(
+    supplierId: string,
+    equivalenceId: string,
+    actor: string,
+    body: unknown,
+  ): Promise<Record<string, unknown>> {
+    if (!isSupplierId(supplierId) || !isSupplierId(equivalenceId)) {
+      throw new BadRequestException('El ID de proveedor o equivalencia no es válido.');
+    }
+    const reason =
+      body && typeof body === 'object' && 'reason' in body
+        ? String((body as { reason?: unknown }).reason ?? '').trim()
+        : '';
+    if (!reason) {
+      throw new BadRequestException('Debe indicar el motivo del rechazo.');
+    }
+    const rows = (await this.dataSource.query(
+      `UPDATE supplier_item_code_equivalences
+       SET status = 'rejected',
+           rejected_by = $3,
+           rejected_at = NOW(),
+           rejection_reason = $4
+       WHERE id = $1::uuid AND supplier_id = $2::uuid AND status = 'pending'
+       RETURNING id, supplier_id, supplier_item_code, ganon_item_code,
+                 supplier_unit, ganon_unit, unit_conversion_factor,
+                 status, created_by, created_at, rejected_by, rejected_at, rejection_reason`,
+      [equivalenceId, supplierId, actor, reason],
+    )) as Array<Record<string, unknown>>;
+    if (rows[0]) return rows[0];
+
+    const existing = (await this.dataSource.query(
+      `SELECT id, supplier_id, supplier_item_code, ganon_item_code,
+              status, created_by, created_at, approved_by, approved_at,
+              rejected_by, rejected_at, rejection_reason
+       FROM supplier_item_code_equivalences
+       WHERE id = $1::uuid AND supplier_id = $2::uuid`,
+      [equivalenceId, supplierId],
+    )) as Array<Record<string, unknown>>;
+    if (!existing[0]) throw new NotFoundException('No se encontró la equivalencia del proveedor.');
+    throw new ConflictException('Solo se pueden rechazar equivalencias en estado pending.');
   }
 
   async update(id: string, value: unknown): Promise<Record<string, unknown>> {

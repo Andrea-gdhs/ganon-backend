@@ -98,9 +98,6 @@ function parseReservation(
     throw new BadRequestException('No repitas una orden de compra en la misma cita.');
   }
 
-  if (requireLineSelections && !isRecord(value.selectedLineIdsByOrder)) {
-    throw new BadRequestException('Selecciona al menos una partida para cada orden de compra.');
-  }
   const selectedLineIdsByOrder: Record<string, string[]> = {};
   const requestedSelections = isRecord(value.selectedLineIdsByOrder)
     ? value.selectedLineIdsByOrder
@@ -124,13 +121,6 @@ function parseReservation(
     }
     selectedLineIdsByOrder[orderNumber] = uniqueLineIds;
   }
-  if (requireLineSelections && (
-    Object.keys(selectedLineIdsByOrder).length !== orderNumbers.length ||
-    orderNumbers.some((orderNumber) => !selectedLineIdsByOrder[orderNumber])
-  )) {
-    throw new BadRequestException('Selecciona al menos una partida para cada orden de compra.');
-  }
-
   return { date, time, orderNumbers, selectedLineIdsByOrder };
 }
 
@@ -928,6 +918,7 @@ export class AppointmentsService {
             return {
               orderNumber,
               lineId: row.line_id,
+              lineNumber: row.line_number !== null && row.line_number !== undefined ? Number(row.line_number) : null,
               itemCode: row.item_name,
               description: row.description,
               unit: row.unit,
@@ -957,6 +948,17 @@ export class AppointmentsService {
         duplicateDetected: n8nResult.duplicados.length > 0,
         documentInconsistencies: inconsistencies,
       });
+      const proposedList = Array.isArray(comparison.proposedEquivalences)
+        ? comparison.proposedEquivalences
+        : [];
+      console.info(
+        `Validación documental booking=${bookingId}: status=${comparison.status}, propuestas=${proposedList.length} (${proposedList.map((p) => `${p.supplierItemCode}->${p.ganonItemCode}:${p.unitConversionFactor ?? 'null'}`).join(', ')})`,
+      );
+      await this.persistProposedEquivalences(
+        manager,
+        supplierId,
+        proposedList,
+      );
       if (unauthorizedOrdersSet.size || ambiguousOrderNumbers.size ||
           inconsistencies.some((message) => message.includes('partidas seleccionadas'))) {
         comparison.status = 'blocked';
@@ -1228,13 +1230,34 @@ export class AppointmentsService {
       [supplierId, lockKeys],
     );
     const rows = (await manager.query(
-      `SELECT invoice_uuid_normalized, invoice_number_normalized
-       FROM portal_appointment_invoice_identities
-       WHERE supplier_id = $1::uuid
-         AND booking_id <> $2::uuid
+      `SELECT paii.invoice_uuid_normalized, paii.invoice_number_normalized
+       FROM portal_appointment_invoice_identities paii
+       JOIN portal_appointment_bookings b ON b.id = paii.booking_id
+       WHERE paii.supplier_id = $1::uuid
+         AND paii.booking_id <> $2::uuid
+         AND paii.released_at IS NULL
          AND (
-           invoice_uuid_normalized = ANY($3::text[])
-           OR invoice_number_normalized = ANY($4::text[])
+           paii.invoice_uuid_normalized = ANY($3::text[])
+           OR paii.invoice_number_normalized = ANY($4::text[])
+         )
+         AND (
+           b.status NOT IN ('cancelled', 'released', 'expired')
+           OR EXISTS (
+             SELECT 1
+             FROM portal_appointment_receipts par
+             WHERE par.booking_id = b.id
+               AND COALESCE(par.status, '') NOT IN ('cancelled', 'void')
+           )
+           OR (
+             paii.invoice_number_normalized IS NOT NULL
+             AND EXISTS (
+               SELECT 1
+               FROM receipts r
+               WHERE r.supplier_id = paii.supplier_id
+                 AND UPPER(TRIM(COALESCE(r.supplier_invoice_number, ''))) = paii.invoice_number_normalized
+                 AND COALESCE(r.status, '') NOT IN ('cancelled', 'void')
+             )
+           )
          )`,
       [supplierId, bookingId, uuids, numbers],
     )) as Array<{
@@ -1245,6 +1268,78 @@ export class AppointmentsService {
       ...(row.invoice_uuid_normalized ? [`UUID:${row.invoice_uuid_normalized}`] : []),
       ...(row.invoice_number_normalized ? [`NUMBER:${row.invoice_number_normalized}`] : []),
     ]);
+  }
+
+  private async persistProposedEquivalences(
+    manager: EntityManager,
+    supplierId: string,
+    proposals: Array<{
+      supplierItemCode: string;
+      ganonItemCode: string;
+      supplierUnit: string | null;
+      ganonUnit: string | null;
+      unitConversionFactor: number | null;
+    }>,
+  ): Promise<void> {
+    for (const proposal of proposals) {
+      const supplierCode = this.normalizeCode(proposal.supplierItemCode);
+      const ganonCode = this.normalizeCode(proposal.ganonItemCode);
+      if (!supplierCode || !ganonCode || supplierCode === ganonCode) continue;
+
+      const existing = (await manager.query(
+        `SELECT id, status, unit_conversion_factor
+         FROM supplier_item_code_equivalences
+         WHERE supplier_id = $1::uuid
+           AND supplier_item_code_normalized = $2
+           AND ganon_item_code_normalized = $3
+         LIMIT 1`,
+        [supplierId, supplierCode, ganonCode],
+      )) as Array<{ id: string; status: string; unit_conversion_factor: string | number | null }>;
+      if (existing.length > 0) {
+        if (
+          existing[0].status === 'pending' &&
+          existing[0].unit_conversion_factor === null &&
+          proposal.unitConversionFactor !== null
+        ) {
+          await manager.query(
+            `UPDATE supplier_item_code_equivalences
+             SET supplier_unit = COALESCE(supplier_unit, $2),
+                 ganon_unit = COALESCE(ganon_unit, $3),
+                 unit_conversion_factor = $4
+             WHERE id = $1::uuid
+               AND status = 'pending'
+               AND unit_conversion_factor IS NULL`,
+            [
+              existing[0].id,
+              proposal.supplierUnit,
+              proposal.ganonUnit,
+              proposal.unitConversionFactor,
+            ],
+          );
+        }
+        continue;
+      }
+
+      await manager.query(
+        `INSERT INTO supplier_item_code_equivalences
+           (id, supplier_id, supplier_item_code, supplier_item_code_normalized,
+            ganon_item_code, ganon_item_code_normalized, status, created_by,
+            supplier_unit, ganon_unit, unit_conversion_factor)
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'pending', 'system:auto_proposal', $7, $8, $9)
+         ON CONFLICT DO NOTHING`,
+        [
+          randomUUID(),
+          supplierId,
+          proposal.supplierItemCode,
+          supplierCode,
+          proposal.ganonItemCode,
+          ganonCode,
+          proposal.supplierUnit,
+          proposal.ganonUnit,
+          proposal.unitConversionFactor,
+        ],
+      );
+    }
   }
 
   private async persistInvoiceIdentities(
@@ -1258,6 +1353,39 @@ export class AppointmentsService {
       const uuid = invoice.uuid.trim().toUpperCase() || null;
       const number = invoice.number.trim().toUpperCase().replace(/\s+/g, '') || null;
       if (!uuid && !number) continue;
+      await manager.query(
+        `UPDATE portal_appointment_invoice_identities paii
+         SET released_at = NOW(),
+             released_reason = 'reused_after_cancellation',
+             updated_at = NOW()
+         FROM portal_appointment_bookings b
+         WHERE b.id = paii.booking_id
+           AND paii.supplier_id = $1::uuid
+           AND paii.booking_id <> $2::uuid
+           AND paii.released_at IS NULL
+           AND (
+             ($3::text IS NOT NULL AND paii.invoice_uuid_normalized = $3)
+             OR ($4::text IS NOT NULL AND paii.invoice_number_normalized = $4)
+           )
+           AND b.status IN ('cancelled', 'released', 'expired')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM portal_appointment_receipts par
+             WHERE par.booking_id = b.id
+               AND COALESCE(par.status, '') NOT IN ('cancelled', 'void')
+           )
+           AND NOT (
+             paii.invoice_number_normalized IS NOT NULL
+             AND EXISTS (
+               SELECT 1
+               FROM receipts r
+               WHERE r.supplier_id = paii.supplier_id
+                 AND UPPER(TRIM(COALESCE(r.supplier_invoice_number, ''))) = paii.invoice_number_normalized
+                 AND COALESCE(r.status, '') NOT IN ('cancelled', 'void')
+             )
+           )`,
+        [supplierId, bookingId, uuid, number],
+      );
       let rows = (await manager.query(
         `INSERT INTO portal_appointment_invoice_identities
            (id, supplier_id, booking_id, invoice_uuid_normalized,
@@ -1596,9 +1724,9 @@ export class AppointmentsService {
         `UPDATE portal_appointment_bookings
          SET status = 'cancelled', cancelled_at = NOW(), updated_at = NOW()
          WHERE id = $1::uuid
-          AND status IN ('confirmed', 'pending_document_validation', 'pending_document_review', 'validation_error')
+          AND status IN ('reserved', 'confirmed', 'pending_document_validation', 'pending_document_review', 'validation_error')
            AND (
-             status IN ('pending_document_validation', 'pending_document_review', 'validation_error')
+             status IN ('reserved', 'pending_document_validation', 'pending_document_review', 'validation_error')
              OR (appointment_date + appointment_time) >
                 (NOW() AT TIME ZONE 'America/Mexico_City')
            )
@@ -1727,10 +1855,13 @@ export class AppointmentsService {
               COALESCE(pol.unit_price, 0)::numeric AS unit_price,
               COALESCE(pol.amount, 0)::numeric AS amount,
               COALESCE(pol.quantity_ordered, 0)::numeric AS quantity_ordered,
-              COALESCE(
-                SUM(rl.quantity_delivered) FILTER (
-                  WHERE r.receipt_type = 'final' AND r.status IN ('released', 'completed')
-                ), 0
+              GREATEST(
+                COALESCE(pol.quantity_received, 0),
+                COALESCE(
+                  SUM(rl.quantity_delivered) FILTER (
+                    WHERE r.receipt_type = 'final' AND r.status IN ('released', 'completed')
+                  ), 0
+                )
               )::numeric AS physical_delivered
        FROM purchase_orders po
        JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
@@ -1754,6 +1885,47 @@ export class AppointmentsService {
       quantity_ordered: string;
       physical_delivered: string;
     }>;
+
+      const compactItemKey = (value: unknown) =>
+        String(value || '').trim().toUpperCase().replace(/\s+/g, '');
+      const missingDescCodes = Array.from(
+        new Set(
+          poRows
+            .filter((r) => !String(r.description || '').trim() && String(r.item_name || '').trim())
+            .map((r) => compactItemKey(r.item_name)),
+        ),
+      );
+      if (missingDescCodes.length) {
+        const descRows = (await executor.query(
+          `SELECT UPPER(REGEXP_REPLACE(TRIM(item_name), '\\s+', '', 'g')) AS code_key,
+                  COUNT(DISTINCT NULLIF(TRIM(description), ''))::int AS distinct_count,
+                  MIN(NULLIF(TRIM(description), '')) AS sample_description
+           FROM purchase_order_lines
+           WHERE NULLIF(TRIM(description), '') IS NOT NULL
+             AND UPPER(REGEXP_REPLACE(TRIM(item_name), '\\s+', '', 'g')) = ANY($1::text[])
+           GROUP BY 1`,
+          [missingDescCodes],
+        )) as Array<{ code_key: string; distinct_count: number; sample_description: string | null }>;
+        const descByCode = new Map<string, string>();
+        for (const d of descRows) {
+          if (Number(d.distinct_count) === 1 && d.sample_description) {
+            descByCode.set(d.code_key, d.sample_description);
+          }
+        }
+        let enrichedCount = 0;
+        for (const row of poRows) {
+          if (!String(row.description || '').trim()) {
+            const enriched = descByCode.get(compactItemKey(row.item_name));
+            if (enriched) {
+              row.description = enriched;
+              enrichedCount += 1;
+            }
+          }
+        }
+        console.info(
+          `Enriquecimiento de contexto OC: faltantes=${missingDescCodes.length}, enriquecidas=${enrichedCount}`,
+        );
+      }
 
     const otherConfirmedRows = (await executor.query(
       `SELECT validation_result->'documentedLinesByOrder' AS documented_lines

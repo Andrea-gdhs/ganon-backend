@@ -3,10 +3,13 @@ export type MatchStatus = 'validated' | 'review_required' | 'blocked';
 export interface InvoiceMatchLine {
   orderNumber: string;
   lineId: string;
+  lineNumber?: number | string | null;
   itemCode: string;
   description: string;
   unit: string;
   unitPrice: string | number | null;
+  priceIncludesTax?: boolean | null;
+  taxRate?: string | number | null;
   quantityOrdered: string | number | null;
   physicalDelivered: string | number | null;
   committedQuantity: string | number | null;
@@ -22,6 +25,18 @@ export interface InvoiceMatchEquivalence {
   supplierItemCode: string;
   ganonItemCode: string;
   status: 'pending' | 'approved';
+  supplierUnit?: string | null;
+  ganonUnit?: string | null;
+  unitConversionFactor?: number | string | null;
+}
+
+export interface ProposedEquivalence {
+  supplierItemCode: string;
+  ganonItemCode: string;
+  supplierUnit: string | null;
+  ganonUnit: string | null;
+  unitConversionFactor: number | null;
+  reason: string;
 }
 
 export interface InvoiceAnalysisLine {
@@ -36,6 +51,8 @@ export interface InvoiceAnalysisLine {
   unit: string;
   unitPrice: string | number | null;
   amount: string | number | null;
+  taxRate?: string | number | null;
+  taxAmount?: string | number | null;
   invoiceUuid: string;
   invoiceNumber: string;
   fileName: string;
@@ -52,6 +69,8 @@ export interface InvoiceAnalysis {
   orderNumbers: string[];
   subtotal: string | number | null;
   total: string | number | null;
+  taxRate?: string | number | null;
+  taxAmount?: string | number | null;
   lines: InvoiceAnalysisLine[];
 }
 
@@ -176,8 +195,40 @@ function normalizeRfc(value: unknown): string {
   return scalarText(value).toUpperCase().replace(/[\s-]+/g, '');
 }
 
+function resolveLineTaxRate(
+  invoiceLine: InvoiceAnalysisLine,
+  invoice: InvoiceAnalysis,
+  poLine: InvoiceMatchLine,
+): number | null {
+  const parseRate = (raw: unknown): number | null => {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return n > 1 ? n / 100 : n;
+  };
+  const explicitLineRate = parseRate(invoiceLine.taxRate);
+  if (explicitLineRate !== null) return explicitLineRate;
+
+  const lineAmount = Number(invoiceLine.amount);
+  const lineTax = Number(invoiceLine.taxAmount);
+  if (Number.isFinite(lineAmount) && lineAmount > 0 && Number.isFinite(lineTax) && lineTax >= 0) {
+    return Number((lineTax / lineAmount).toFixed(6));
+  }
+
+  const explicitInvRate = parseRate(invoice.taxRate);
+  if (explicitInvRate !== null) return explicitInvRate;
+
+  const subtotal = Number(invoice.subtotal);
+  const total = Number(invoice.total);
+  if (Number.isFinite(subtotal) && subtotal > 0 && Number.isFinite(total) && total >= subtotal) {
+    return Number(((total - subtotal) / subtotal).toFixed(6));
+  }
+
+  return parseRate(poLine.taxRate);
+}
+
 function normalizeDescription(value: unknown): string {
-  return scalarText(value)
+  return normalizeNominalInches(scalarText(value))
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase()
@@ -193,6 +244,178 @@ function normalizeUnit(value: unknown): string {
   if (['M', 'MT', 'MTR', 'METRO', 'METROS'].includes(raw)) return 'METRO';
   if (['ROLLO', 'ROLLOS', 'RL'].includes(raw)) return 'ROLLO';
   return raw;
+}
+
+function extractMetersPerRoll(description: unknown): number | null {
+  const text = normalizeDescription(description);
+  if (!text) return null;
+  const match = text.match(/\bROLLO\s+(?:(?:DE|CON)\s+)?(\d+(?:\.\d+)?)\s*(?:M|MT|MTR|MTS|METRO|METROS)\b/)
+    || text.match(/\b(\d+(?:\.\d+)?)\s*(?:M|MT|MTR|MTS|METRO|METROS)\s*(?:X\s*ROLLO|POR\s*ROLLO|ROLLO)\b/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function resolveUnitConversion(params: {
+  invoiceUnit: string;
+  poUnit: string;
+  equivalence?: {
+    supplierUnit?: string | null;
+    ganonUnit?: string | null;
+    unitConversionFactor?: number | string | null;
+  } | null;
+  invoiceDescriptions: string[];
+  poDescription: string;
+}): { factor: number; source: 'equivalence' | 'presentation' } | null {
+  const invU = normalizeUnit(params.invoiceUnit);
+  const poU = normalizeUnit(params.poUnit);
+  if (!invU || !poU || invU === poU) return null;
+
+  const eqFactor = Number(params.equivalence?.unitConversionFactor);
+  if (Number.isFinite(eqFactor) && eqFactor > 0) {
+    const eqSupU = params.equivalence?.supplierUnit ? normalizeUnit(params.equivalence.supplierUnit) : invU;
+    const eqGanU = params.equivalence?.ganonUnit ? normalizeUnit(params.equivalence.ganonUnit) : poU;
+    if (eqSupU === invU && eqGanU === poU) {
+      return { factor: eqFactor, source: 'equivalence' };
+    }
+  }
+
+  if (invU === 'METRO' && poU === 'ROLLO') {
+    const meters = extractMetersPerRoll(params.poDescription)
+      || params.invoiceDescriptions.map(extractMetersPerRoll).find((v) => v !== null)
+      || null;
+    if (meters) return { factor: 1 / meters, source: 'presentation' };
+  }
+  if (invU === 'ROLLO' && poU === 'METRO') {
+    const meters = extractMetersPerRoll(params.poDescription)
+      || params.invoiceDescriptions.map(extractMetersPerRoll).find((v) => v !== null)
+      || null;
+    if (meters) return { factor: meters, source: 'presentation' };
+  }
+  return null;
+}
+
+function normalizeNominalInches(text: string): string {
+  return text
+    .replace(/\b1\s*\/\s*2\s*(?:"|''|\b(?:PULGADA|PULGADAS|IN)\b)/gi, ' 12 MM ')
+    .replace(/\b3\s*\/\s*4\s*(?:"|''|\b(?:PULGADA|PULGADAS|IN)\b)/gi, ' 19 MM ')
+    .replace(/\b1\s*(?:"|''|\b(?:PULGADA|PULGADAS|IN)\b)/gi, ' 25 MM ');
+}
+
+function extractDimensions(text: string): string[] {
+  const withInches = normalizeNominalInches(scalarText(text));
+  const norm = normalizeDescription(withInches).replace(/(\d+(?:\.\d+)?)\s*(MM|CM|MTS|MT|M)\b/g, '$1$2');
+  const matches = norm.match(/\b\d+(?:\.\d+)?(?:MM|CM|MTS|MT|M)\b/g) || [];
+  return [...new Set(matches.map((m) => m.replace(/MTS$|MT$/, 'M')))];
+}
+
+function extractColors(text: string): string[] {
+  const norm = normalizeDescription(text);
+  const colorMap: Record<string, string> = {
+    BLANCO: 'BLANCO',
+    BLANCA: 'BLANCO',
+    CRUDO: 'CRUDO',
+    CRUDA: 'CRUDO',
+    NATURAL: 'CRUDO',
+    NEGRO: 'NEGRO',
+    NEGRA: 'NEGRO',
+    AZUL: 'AZUL',
+    ROJO: 'ROJO',
+    ROJA: 'ROJO',
+    VERDE: 'VERDE',
+    AMARILLO: 'AMARILLO',
+    AMARILLA: 'AMARILLO',
+    GRIS: 'GRIS',
+    BEIGE: 'BEIGE',
+    CAFE: 'CAFE',
+  };
+  const tokens = norm.split(' ');
+  const found = new Set<string>();
+  for (const t of tokens) {
+    if (colorMap[t]) found.add(colorMap[t]);
+  }
+  return [...found];
+}
+
+function extractProductFamilies(text: string): string[] {
+  const norm = normalizeDescription(text);
+  const familyMap: Record<string, string> = {
+    CINT: 'CINTA',
+    CINTA: 'CINTA',
+    CINTAS: 'CINTA',
+    RIBETE: 'CINTA',
+    ELASTICO: 'ELASTICO',
+    ELASTICOS: 'ELASTICO',
+    CROCHET: 'ELASTICO',
+    MANGUERA: 'MANGUERA',
+    TORNILLO: 'TORNILLO',
+    BOLSA: 'BOLSA',
+    CAJA: 'CAJA',
+    ETIQUETA: 'ETIQUETA',
+    HILO: 'HILO',
+    CORDON: 'CORDON',
+    CABLE: 'CABLE',
+  };
+  const found = new Set<string>();
+  for (const token of norm.split(' ')) {
+    if (familyMap[token]) found.add(familyMap[token]);
+  }
+  return [...found];
+}
+
+function hasAttributeContradiction(invoiceDescriptions: string[], poDescription: string): boolean {
+  const poFamilies = extractProductFamilies(poDescription);
+  const invFamilies = [...new Set(invoiceDescriptions.flatMap(extractProductFamilies))];
+  if (poFamilies.length > 0 && invFamilies.length > 0) {
+    const familyOverlap = invFamilies.some((f) => poFamilies.includes(f));
+    if (!familyOverlap) return true;
+  }
+  const poDims = extractDimensions(poDescription);
+  const invDims = [...new Set(invoiceDescriptions.flatMap(extractDimensions))];
+  if (poDims.length > 0 && invDims.length > 0) {
+    const dimOverlap = invDims.some((d) => poDims.includes(d));
+    if (!dimOverlap) return true;
+  }
+  const poColors = extractColors(poDescription);
+  const invColors = [...new Set(invoiceDescriptions.flatMap(extractColors))];
+  if (poColors.length > 0 && invColors.length > 0) {
+    const colorOverlap = invColors.some((c) => poColors.includes(c));
+    if (!colorOverlap) return true;
+  }
+  return false;
+}
+
+function descriptionSimilarityScore(invoiceDescriptions: string[], poDescription: string): number {
+  const tokenize = (text: string) =>
+    normalizeDescription(normalizeNominalInches(text))
+      .replace(/\bNATURAL\b/g, 'CRUDO')
+      .replace(/\bBLANCA\b/g, 'BLANCO')
+      .replace(/(\d+)(MM|CM|MTS|MT|M|KG|PZ|PZA)\b/g, '$1 $2')
+      .split(' ')
+      .filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  const poNorm = normalizeDescription(poDescription);
+  if (!poNorm) return 0;
+  const poTokens = new Set(tokenize(poDescription));
+  if (!poTokens.size) return 0;
+
+  let best = 0;
+  for (const desc of invoiceDescriptions) {
+    const invNorm = normalizeDescription(desc);
+    if (!invNorm) continue;
+    if (invNorm === poNorm) return 1;
+    const invTokens = new Set(tokenize(desc));
+    if (!invTokens.size) continue;
+    let overlap = 0;
+    for (const token of invTokens) {
+      if (poTokens.has(token)) overlap += 1;
+    }
+    const union = new Set([...invTokens, ...poTokens]).size;
+    const jaccard = union > 0 ? overlap / union : 0;
+    const invoiceRecall = overlap >= 3 ? overlap / invTokens.size : 0;
+    const score = Math.max(jaccard, invoiceRecall);
+    if (score > best) best = score;
+  }
+  return best;
 }
 
 function normalizedInvoiceIdentity(invoice: InvoiceAnalysis): string[] {
@@ -340,6 +563,7 @@ export function compareInvoiceAnalyses(params: {
   const totalByLine = new Map<string, DecimalFraction>();
   const matchResults: Array<Record<string, unknown>> = [];
   const identifiedOrderNumbers = new Set<string>();
+  const proposedEquivalences: ProposedEquivalence[] = [];
   let hasReviewIssue = invoicesWithoutIdentity.length > 0 ||
     Boolean(params.documentInconsistencies?.length);
 
@@ -373,6 +597,9 @@ export function compareInvoiceAnalyses(params: {
     const invoiceAmountValues: Array<unknown> = [];
 
     for (const invoiceLine of invoice.lines) {
+      if (invoiceLine.amount !== null && invoiceLine.amount !== undefined) {
+        invoiceAmountValues.push(invoiceLine.amount);
+      }
       const sourceOrder = invoiceLine.orderNumber.trim();
       const evidenceOrderNumber = sourceOrder ||
         (invoiceOrderNumbers.length === 1 ? invoiceOrderNumbers[0] : '');
@@ -397,6 +624,10 @@ export function compareInvoiceAnalyses(params: {
         kind: 'exact_code' | 'approved_equivalence' | 'pending_equivalence' | 'description_only';
         matchedCode: string;
         descriptionMatch: boolean;
+        lineNumberMatch: boolean;
+        effectiveQuantity: string | number | null;
+        effectiveUnitPrice: string | number | null;
+        conversionFactor: number | null;
         issues: string[];
       }> = [];
       for (const order of scope) {
@@ -414,13 +645,39 @@ export function compareInvoiceAnalyses(params: {
               equivalence.ganonCode === itemCode,
           );
           const descriptionMatch = descriptions.includes(normalizeDescription(line.description));
-          if (!exactCode && !approvedMatch && !pendingMatch && !descriptionMatch) continue;
+          const hasPoDescription = Boolean(normalizeDescription(line.description));
+          const similarityScore = descriptionMatch
+            ? 1
+            : descriptionSimilarityScore(descriptions, line.description);
+          const attributeContradiction = hasPoDescription
+            ? hasAttributeContradiction(descriptions, line.description)
+            : false;
+          const validPendingMatch = pendingMatch && hasPoDescription && !attributeContradiction
+            ? pendingMatch
+            : undefined;
+          const lineNumberMatch =
+            invoiceLine.lineNumber !== undefined &&
+            invoiceLine.lineNumber !== null &&
+            invoiceLine.lineNumber !== '' &&
+            line.lineNumber !== undefined &&
+            line.lineNumber !== null &&
+            line.lineNumber !== '' &&
+            Number(invoiceLine.lineNumber) === Number(line.lineNumber);
+          const progressiveMatch =
+            !exactCode &&
+            !approvedMatch &&
+            !validPendingMatch &&
+            !descriptionMatch &&
+            hasPoDescription &&
+            !attributeContradiction &&
+            (similarityScore >= 0.35 || (lineNumberMatch && similarityScore >= 0.25));
+          if (!exactCode && !approvedMatch && !validPendingMatch && !descriptionMatch && !progressiveMatch) continue;
 
           const kind = exactCode
             ? 'exact_code'
             : approvedMatch
               ? 'approved_equivalence'
-              : pendingMatch
+              : validPendingMatch
                 ? 'pending_equivalence'
                 : 'description_only';
           const issues: string[] = [];
@@ -428,25 +685,67 @@ export function compareInvoiceAnalyses(params: {
           const unitPrice = invoiceLine.unitPrice;
           const amount = invoiceLine.amount;
           const available = line.availableQuantity;
-          if (!parseDecimal(quantity) || !decimalAtMost(quantity, available) || Number(quantity) <= 0) {
-            issues.push(`Cantidad ${String(quantity)} supera el saldo disponible o no es válida.`);
+
+          const conversion = resolveUnitConversion({
+            invoiceUnit: invoiceLine.unit,
+            poUnit: line.unit,
+            equivalence: approvedMatch || pendingMatch || null,
+            invoiceDescriptions: descriptions,
+            poDescription: line.description,
+          });
+          const effectiveQuantity = conversion && parseDecimal(quantity)
+            ? Number(quantity) * conversion.factor
+            : quantity;
+          const effectiveUnitPrice = conversion && parseDecimal(unitPrice)
+            ? Number(unitPrice) / conversion.factor
+            : unitPrice;
+
+          const effectiveQuantityNum = Number(effectiveQuantity);
+          const availableNum = Number(available);
+          if (!parseDecimal(effectiveQuantity) || !decimalAtMost(effectiveQuantity, available) || effectiveQuantityNum <= 0) {
+            if (conversion) {
+              const excess = Math.max(0, Number((effectiveQuantityNum - availableNum).toFixed(6)));
+              issues.push(
+                `${line.itemCode}: se facturan ${effectiveQuantityNum} ${line.unit || 'unidades'} (${String(quantity)} ${invoiceLine.unit || ''}) y solamente existen ${availableNum} ${line.unit || 'unidades'} disponibles. Excedente: ${excess}.`,
+              );
+            } else {
+              issues.push(`Cantidad ${String(quantity)} supera el saldo disponible o no es válida.`);
+            }
           }
           if (!invoiceLine.unit || !line.unit ||
-              normalizeUnit(invoiceLine.unit) !== normalizeUnit(line.unit)) {
+              (normalizeUnit(invoiceLine.unit) !== normalizeUnit(line.unit) && !conversion)) {
             issues.push(`Unidad incompatible: factura "${invoiceLine.unit || 'sin unidad'}" vs OC "${line.unit || 'sin unidad'}".`);
           }
-          if (!parseDecimal(unitPrice) || !parseDecimal(line.unitPrice) ||
-              !decimalEquals(unitPrice, line.unitPrice)) {
-            issues.push(`Precio unitario de factura (${String(unitPrice)}) distinto al de la OC (${String(line.unitPrice)}).`);
+          const taxRate = resolveLineTaxRate(invoiceLine, invoice, line);
+          const poUnitPriceNum = Number(line.unitPrice);
+          const poIncludesTax = line.priceIncludesTax === true;
+          const normalizedPoPrice =
+            Number.isFinite(poUnitPriceNum) && taxRate !== null && taxRate > 0 && poIncludesTax
+              ? Number((poUnitPriceNum / (1 + taxRate)).toFixed(6))
+              : line.unitPrice;
+          const effectivePriceNum = Number(effectiveUnitPrice);
+          const normalizedPoPriceNum = Number(normalizedPoPrice);
+          const pricesMatch =
+            parseDecimal(effectiveUnitPrice) &&
+            parseDecimal(normalizedPoPrice) &&
+            (decimalEquals(effectiveUnitPrice, normalizedPoPrice) ||
+              (poIncludesTax && taxRate !== null && taxRate > 0 && Number.isFinite(effectivePriceNum) && Number.isFinite(normalizedPoPriceNum) && Math.abs(effectivePriceNum - normalizedPoPriceNum) <= 0.01));
+
+          if (!parseDecimal(effectiveUnitPrice) || !parseDecimal(line.unitPrice) || !pricesMatch) {
+            if (conversion || (poIncludesTax && taxRate !== null && taxRate > 0)) {
+              const rateLabel = taxRate !== null ? `${(taxRate * 100).toFixed(2)}%` : 'N/D';
+              issues.push(
+                `${line.itemCode}: precio convertido de factura $${Number(effectiveUnitPrice).toFixed(2)} por ${line.unit || 'unidad'} frente a precio OC normalizado sin IVA $${Number(normalizedPoPrice).toFixed(2)} (OC original $${Number(line.unitPrice).toFixed(4)} ${poIncludesTax ? 'con impuesto' : 'sin impuesto'}, tasa ${rateLabel}).`,
+              );
+            } else {
+              issues.push(`Precio unitario de factura (${String(unitPrice)}) distinto al de la OC (${String(line.unitPrice)}).`);
+            }
           }
           if (!parseDecimal(amount) || !parseDecimal(quantity) || !parseDecimal(unitPrice) ||
               !decimalProductEquals(quantity, unitPrice, amount)) {
             issues.push('El importe de la partida no coincide exactamente con cantidad por precio unitario.');
-          } else if (parseDecimal(line.unitPrice) &&
-              !decimalProductEquals(quantity, line.unitPrice, amount)) {
-            issues.push('El importe de la partida no coincide exactamente con cantidad por precio unitario de la OC.');
           }
-          if (codes.length > 1 && new Set(codes).size > 1) {
+          if (codes.length > 1 && new Set(codes).size > 1 && exactCode) {
             issues.push('Los códigos identificados en XML/PDF son distintos.');
           }
           candidates.push({
@@ -454,14 +753,20 @@ export function compareInvoiceAnalyses(params: {
             line,
             kind,
             matchedCode: exactCode ? itemCode : approvedMatch?.supplierItemCode || pendingMatch?.supplierItemCode || '',
-            descriptionMatch,
+            descriptionMatch: descriptionMatch || progressiveMatch,
+            lineNumberMatch,
+            effectiveQuantity,
+            effectiveUnitPrice,
+            conversionFactor: conversion ? conversion.factor : null,
             issues,
           });
         }
       }
 
       const codeCandidates = candidates.filter((candidate) =>
-        candidate.kind === 'exact_code' || candidate.kind === 'approved_equivalence',
+        candidate.kind === 'exact_code' ||
+        candidate.kind === 'approved_equivalence' ||
+        ((candidate.kind === 'pending_equivalence' || candidate.kind === 'description_only') && candidate.issues.length === 0),
       );
       const fullySupported = codeCandidates.filter((candidate) => candidate.issues.length === 0);
       let chosen = fullySupported.length === 1 ? fullySupported[0] : null;
@@ -474,12 +779,55 @@ export function compareInvoiceAnalyses(params: {
       const candidateOrders = [...new Set(candidates.map((candidate) => candidate.order.orderNumber))];
       candidateOrders.forEach((order) => invoiceCandidateOrders.add(order));
       if (!chosen) {
+        const descriptionCandidates = candidates.filter((candidate) => candidate.kind === 'description_only');
+        const lineMatchedCandidates = descriptionCandidates.filter((candidate) => candidate.lineNumberMatch);
+        const singleDescriptionCandidate =
+          descriptionCandidates.length === 1
+            ? descriptionCandidates[0]
+            : lineMatchedCandidates.length === 1
+              ? lineMatchedCandidates[0]
+              : null;
+        const candidateForProposal = singleDescriptionCandidate
+          || (candidates.length === 1 && candidates[0].kind === 'pending_equivalence' ? candidates[0] : null);
+        if (candidateForProposal) {
+          const supplierCode = codes[0] || normalizeCode(invoiceLine.pdfCode || invoiceLine.xmlCode || invoiceLine.code);
+          const ganonCode = normalizeCode(candidateForProposal.line.itemCode);
+          if (supplierCode && ganonCode && supplierCode !== ganonCode) {
+            const alreadyProposed = proposedEquivalences.some(
+              (p) => normalizeCode(p.supplierItemCode) === supplierCode && normalizeCode(p.ganonItemCode) === ganonCode,
+            );
+            if (!alreadyProposed) {
+              const conv = resolveUnitConversion({
+                invoiceUnit: invoiceLine.unit,
+                poUnit: candidateForProposal.line.unit,
+                equivalence: null,
+                invoiceDescriptions: descriptions,
+                poDescription: candidateForProposal.line.description,
+              });
+              const needsFactorBackfill = candidateForProposal.kind === 'pending_equivalence'
+                ? Boolean(conv && conv.factor > 0)
+                : true;
+              if (needsFactorBackfill) {
+                proposedEquivalences.push({
+                  supplierItemCode: supplierCode,
+                  ganonItemCode: ganonCode,
+                  supplierUnit: invoiceLine.unit || null,
+                  ganonUnit: candidateForProposal.line.unit || null,
+                  unitConversionFactor: conv ? conv.factor : null,
+                  reason: candidateForProposal.kind === 'pending_equivalence'
+                    ? 'Actualización de factor de conversión para equivalencia pendiente'
+                    : 'Coincidencia única por descripción y atributos dentro de OC reservada',
+                });
+              }
+            }
+          }
+        }
         const reason = candidates.length === 0
           ? `No se encontró una partida candidata para "${invoiceLine.code || invoiceLine.description || 'sin código ni descripción'}".`
           : codeCandidates.length > 1
             ? 'La partida tiene varias coincidencias posibles.'
-            : candidates.every((candidate) => candidate.kind === 'pending_equivalence')
-              ? 'La equivalencia encontrada está pendiente de aprobación.'
+            : candidates.some((candidate) => candidate.issues.length > 0)
+              ? candidates.flatMap((candidate) => candidate.issues)[0]
               : 'La evidencia de artículo no es suficiente para asignar la partida.';
         invoiceIssues.push(reason);
         unmatchedLines.push({
@@ -533,7 +881,7 @@ export function compareInvoiceAnalyses(params: {
       }
       const cumulative = addDecimals(
         totalByLine.get(chosen.line.lineId) || { numerator: 0n, denominator: 1n },
-        parseDecimal(invoiceLine.quantity) || { numerator: 0n, denominator: 1n },
+        parseDecimal(chosen.effectiveQuantity) || { numerator: 0n, denominator: 1n },
       );
       totalByLine.set(chosen.line.lineId, cumulative);
       const current = documentedLinesByOrder[chosen.order.orderNumber] || [];
@@ -572,9 +920,6 @@ export function compareInvoiceAnalyses(params: {
         ],
         differences: chosen.issues,
       });
-      if (invoiceLine.amount !== null && invoiceLine.amount !== undefined) {
-        invoiceAmountValues.push(invoiceLine.amount);
-      }
     }
 
     if (!parseDecimal(invoice.subtotal)) {
@@ -679,5 +1024,6 @@ export function compareInvoiceAnalyses(params: {
     invoices: matchResults,
     inconsistencies: [...new Set(inconsistencies)],
     reviewReason: status === 'validated' ? null : [...new Set(inconsistencies)].join(' '),
+    proposedEquivalences,
   };
 }

@@ -568,9 +568,13 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       statusSource === 'netsuite_status_sync'
         ? storedStatus
         : '';
-    order.deliveryStatus = ['closed', 'delivered', 'partially_received', 'pending'].includes(
-      externalStatus,
-    )
+    order.deliveryStatus = [
+      'closed',
+      'delivered',
+      'partially_received',
+      'pending',
+      'received_pending_billing',
+    ].includes(externalStatus)
       ? externalStatus
       : lines.length === 0
         ? 'pending'

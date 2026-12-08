@@ -191,16 +191,25 @@ describe('AppointmentsService', () => {
     expect(dataSource.query).not.toHaveBeenCalled();
   });
 
-  it('rejects reservations without purchase order line selections', async () => {
-    await expect(
-      service.reserve(user, {
-        date: '2030-10-15',
-        time: '10:00',
-        orderNumbers: ['OC-1'],
+  it('allows reservations without manual purchase order line selections (automatic document identification)', async () => {
+    dataSource.query
+      .mockResolvedValueOnce([{ po_number: 'OC-1' }])
+      .mockResolvedValueOnce([]);
+    const manager = {
+      query: jest.fn().mockImplementation((sql: string) => {
+        if (sql.includes('FROM purchase_orders po')) return [{ po_number: 'OC-1', status: 'pending' }];
+        if (sql.includes('INSERT INTO portal_appointment_bookings')) return [{ id: 'booking-auto-1', expires_at: '2030-10-15T10:08:00Z' }];
+        return [];
       }),
-    ).rejects.toThrow('Selecciona al menos una partida para cada orden de compra.');
+    };
+    dataSource.transaction.mockImplementationOnce((cb: (m: typeof manager) => unknown) => cb(manager));
 
-    expect(dataSource.query).not.toHaveBeenCalled();
+    const res = await service.reserve(user, {
+      date: '2030-10-15',
+      time: '10:00',
+      orderNumbers: ['OC-1'],
+    });
+    expect(res.id).toBe('booking-auto-1');
   });
 
   it('allows cancelling an expired appointment that is still in document review', async () => {
@@ -228,7 +237,7 @@ describe('AppointmentsService', () => {
 
     await expect(service.cancel(user, bookingId)).resolves.toEqual({ cancelled: true });
     expect(manager.query.mock.calls[1][0]).toContain(
-      "status IN ('pending_document_validation', 'pending_document_review', 'validation_error')",
+      "status IN ('reserved', 'pending_document_validation', 'pending_document_review', 'validation_error')",
     );
   });
 
@@ -817,5 +826,74 @@ describe('AppointmentsService', () => {
     expect(result.confirmedOrders).toEqual([]);
     expect(result.releasedOrders).toEqual([]);
     expect(result.inconsistencies.join(' ')).toContain('Cantidad');
+  });
+
+  it('excludes released_at IS NOT NULL and cancelled bookings without receipts when checking duplicates', async () => {
+    const svc = new AppointmentsService(dataSource as unknown as DataSource, { get: () => undefined } as any, { validateDocuments: jest.fn() } as any);
+    const manager = {
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes('pg_advisory_xact_lock')) return [];
+        if (sql.includes('FROM portal_appointment_invoice_identities paii')) {
+          expect(sql).toContain('paii.released_at IS NULL');
+          expect(sql).toContain("b.status NOT IN ('cancelled', 'released', 'expired')");
+          expect(sql).toContain('FROM portal_appointment_receipts par');
+          expect(sql).toContain('FROM receipts r');
+          return [];
+        }
+        return [];
+      }),
+    };
+
+    const duplicates = await (svc as any).findDuplicateInvoiceIdentities(
+      manager,
+      supplierId,
+      'booking-new',
+      [{ uuid: 'UUID-1', number: 'FA144579' }],
+    );
+    expect(duplicates).toEqual([]);
+  });
+
+  it('blocks duplicate invoice when associated booking is active or has a receipt', async () => {
+    const svc = new AppointmentsService(dataSource as unknown as DataSource, { get: () => undefined } as any, { validateDocuments: jest.fn() } as any);
+    const manager = {
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes('pg_advisory_xact_lock')) return [];
+        if (sql.includes('FROM portal_appointment_invoice_identities paii')) {
+          return [{ invoice_uuid_normalized: 'UUID-1', invoice_number_normalized: 'FA144579' }];
+        }
+        return [];
+      }),
+    };
+
+    const duplicates = await (svc as any).findDuplicateInvoiceIdentities(
+      manager,
+      supplierId,
+      'booking-new',
+      [{ uuid: 'UUID-1', number: 'FA144579' }],
+    );
+    expect(duplicates).toEqual(['UUID:UUID-1', 'NUMBER:FA144579']);
+  });
+
+  it('releases cancelled identity history before inserting new identity and throws ConflictException on concurrent insert', async () => {
+    const svc = new AppointmentsService(dataSource as unknown as DataSource, { get: () => undefined } as any, { validateDocuments: jest.fn() } as any);
+    const queries: string[] = [];
+    const manager = {
+      query: jest.fn(async (sql: string) => {
+        queries.push(sql);
+        return [];
+      }),
+    };
+
+    await expect(
+      (svc as any).persistInvoiceIdentities(
+        manager,
+        supplierId,
+        'booking-new',
+        [{ uuid: 'UUID-1', number: 'FA144579' }],
+        'review_required',
+      ),
+    ).rejects.toThrow('La factura FA144579 fue registrada en otra cita durante la validación');
+
+    expect(queries.some((q) => q.includes("released_reason = 'reused_after_cancellation'"))).toBe(true);
   });
 });

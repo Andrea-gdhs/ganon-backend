@@ -306,6 +306,7 @@ describe('EvaluationsService signature updates', () => {
         { ...common, order_id: 'delivered-order', po_number: 'OC-400', status: 'delivered' },
         { ...common, order_id: 'partial-order', po_number: 'OC-500', status: 'partially_received' },
         { ...common, order_id: 'pending-order', po_number: 'OC-600', status: 'pending' },
+        { ...common, order_id: 'rpb-order', po_number: 'OC-700', status: 'received_pending_billing' },
       ]);
       const service = new EvaluationsService(
         { query } as unknown as DataSource,
@@ -318,6 +319,7 @@ describe('EvaluationsService signature updates', () => {
         'delivered',
         'partially_received',
         'pending',
+        'received_pending_billing',
       ]);
       expect(orders[0].fullyReceived).toBe(false);
       expect(orders[1].fullyReceived).toBe(false);

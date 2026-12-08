@@ -115,11 +115,7 @@ describe('SuppliersService', () => {
   it('records who approved a supplier item-code equivalence and when', async () => {
     const supplierId = 'f628b198-e7b2-46c1-b075-275e777ecf12';
     const equivalenceId = 'b876aa54-673c-45ab-8c63-c06c267120d6';
-    dataSource.query.mockResolvedValueOnce([{
-      id: equivalenceId,
-      status: 'approved',
-      approved_by: 'admin-subject',
-    }]);
+    dataSource.query.mockResolvedValueOnce([{ id: equivalenceId, supplier_item_code_normalized: 'SUP-1', ganon_item_code_normalized: 'GANON-100', status: 'pending', unit_conversion_factor: '0.020000' }]).mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: equivalenceId, status: 'approved', approved_by: 'admin-subject' }]);
 
     await expect(service.approveItemCodeEquivalence(
       supplierId,

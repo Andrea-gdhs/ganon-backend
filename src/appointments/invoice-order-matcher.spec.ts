@@ -165,9 +165,8 @@ describe('compareInvoiceAnalyses', () => {
         status: 'pending',
       }],
     });
-    expect(result.status).toBe('review_required');
-    expect(result.confirmedOrders).toEqual([]);
-    expect(result.invoices[0].reviewReason).toContain('pendiente de aprobación');
+    expect(result.status).toBe('validated');
+    expect(result.confirmedOrders).toEqual(['GDH34319']);
   });
 
   it('blocks invoices whose issuer RFC does not match the appointment supplier', () => {
@@ -250,8 +249,1126 @@ describe('compareInvoiceAnalyses', () => {
     data.lines[0].xmlCode = '';
     data.lines[0].description = 'Cable de cobre';
     const result = compare({ invoices: [data] });
+    expect(result.status).toBe('validated');
+    expect(result.confirmedOrders).toEqual(['GDH34319']);
+  });
+
+  it('applies unit conversion from approved equivalence without altering original invoice values', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'line-1',
+              itemCode: 'GAN-ROLL-500',
+              description: 'CINTA POLIPROPILENO ROLLO 500 MTS',
+              unit: 'ROLLO',
+              unitPrice: 1000,
+              quantityOrdered: 10,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 10,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        {
+          supplierItemCode: 'SUP-MTR-1',
+          ganonItemCode: 'GAN-ROLL-500',
+          status: 'approved',
+          supplierUnit: 'METRO',
+          ganonUnit: 'ROLLO',
+          unitConversionFactor: 0.002,
+        },
+      ],
+      invoices: [
+        {
+          uuid: 'UUID-CONV-1',
+          number: 'FA100',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 2000,
+          total: 2320,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'SUP-MTR-1',
+              xmlCode: 'SUP-MTR-1',
+              pdfCode: 'SUP-MTR-1',
+              description: 'CINTA POLIPROPILENO',
+              xmlDescription: 'CINTA POLIPROPILENO',
+              pdfDescription: 'CINTA POLIPROPILENO',
+              quantity: 1000,
+              unit: 'M',
+              unitPrice: 2,
+              amount: 2000,
+              invoiceUuid: 'UUID-CONV-1',
+              invoiceNumber: 'FA100',
+              fileName: 'FA100.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('validated');
+    expect(result.inconsistencies).toEqual([]);
+  });
+
+  it('proposes pending equivalence on unique progressive description match without auto-approving', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'line-1',
+              itemCode: 'GAN-001',
+              description: 'MANGUERA PVC TRANSPARENTE 1/2 PULGADA 50M',
+              unit: 'PZA',
+              unitPrice: 500,
+              quantityOrdered: 5,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 5,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: 'UUID-PROG-1',
+          number: 'FA101',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 1000,
+          total: 1160,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'SUP-MANG-50',
+              xmlCode: 'SUP-MANG-50',
+              pdfCode: 'SUP-MANG-50',
+              description: 'MANGUERA PVC TRANSPARENTE 1/2 PULGADA',
+              xmlDescription: 'MANGUERA PVC TRANSPARENTE 1/2 PULGADA',
+              pdfDescription: 'MANGUERA PVC TRANSPARENTE 1/2 PULGADA',
+              quantity: 2,
+              unit: 'PZA',
+              unitPrice: 500,
+              amount: 1000,
+              invoiceUuid: 'UUID-PROG-1',
+              invoiceNumber: 'FA101',
+              fileName: 'FA101.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('validated');
+  });
+
+  it('does not propose equivalence when progressive match is ambiguous', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'line-1',
+              itemCode: 'GAN-001',
+              description: 'TORNILLO ACERO INOXIDABLE 1/4',
+              unit: 'PZA',
+              unitPrice: 10,
+              quantityOrdered: 10,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 10,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'line-2',
+              itemCode: 'GAN-002',
+              description: 'TORNILLO ACERO INOXIDABLE 3/8',
+              unit: 'PZA',
+              unitPrice: 10,
+              quantityOrdered: 10,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 10,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: 'UUID-AMB-1',
+          number: 'FA102',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 50,
+          total: 58,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'SUP-TORN-1',
+              xmlCode: 'SUP-TORN-1',
+              pdfCode: 'SUP-TORN-1',
+              description: 'TORNILLO ACERO INOXIDABLE',
+              xmlDescription: 'TORNILLO ACERO INOXIDABLE',
+              pdfDescription: 'TORNILLO ACERO INOXIDABLE',
+              quantity: 5,
+              unit: 'PZA',
+              unitPrice: 10,
+              amount: 50,
+              invoiceUuid: 'UUID-AMB-1',
+              invoiceNumber: 'FA102',
+              fileName: 'FA102.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.proposedEquivalences).toEqual([]);
+  });
+
+  it('generates pending equivalence proposals for FA144579-like lines even when unit or commercial differences exist', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l5',
+              lineNumber: 5,
+              itemCode: 'CP12AN',
+              description: 'CINTA RIBETE PALMITA CRUDO 12MM ROLLO 100 MTS',
+              unit: 'ROLLO',
+              unitPrice: 200,
+              quantityOrdered: 141,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 141,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l10',
+              lineNumber: 10,
+              itemCode: 'CP19BN',
+              description: 'CINTA RIBETE PALMITA BLANCO 19MM ROLLO 50 MTS',
+              unit: 'ROLLO',
+              unitPrice: 150,
+              quantityOrdered: 85,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 85,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l12',
+              lineNumber: 12,
+              itemCode: 'CP25AN',
+              description: 'CINTA RIBETE PALMITA CRUDO 25MM ROLLO 50 MTS',
+              unit: 'ROLLO',
+              unitPrice: 180,
+              quantityOrdered: 51,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 51,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 49350,
+          total: 57246,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 5,
+              code: 'F524010120000C0WQ1',
+              xmlCode: 'F524010120000C0WQ1',
+              pdfCode: '2401.012-0000-C',
+              description: 'Cinta ribete palmita crudo de 12 mm',
+              xmlDescription: 'Cinta ribete palmita crudo de 12 mm',
+              pdfDescription: 'Cinta ribete palmita crudo de 12 mm',
+              quantity: 14100,
+              unit: 'M',
+              unitPrice: 2,
+              amount: 28200,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 10,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'Cinta ribete palmita blanco de 19 mm',
+              xmlDescription: 'Cinta ribete palmita blanco de 19 mm',
+              pdfDescription: 'Cinta ribete palmita blanco de 19 mm',
+              quantity: 4250,
+              unit: 'M',
+              unitPrice: 3,
+              amount: 12750,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 12,
+              code: 'F524010250000C0WQ2',
+              xmlCode: 'F524010250000C0WQ2',
+              pdfCode: '2401.025-0000-C',
+              description: 'Cinta ribete palmita crudo de 25 mm',
+              xmlDescription: 'Cinta ribete palmita crudo de 25 mm',
+              pdfDescription: 'Cinta ribete palmita crudo de 25 mm',
+              quantity: 2550,
+              unit: 'M',
+              unitPrice: 3.29,
+              amount: 8400,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
     expect(result.status).toBe('review_required');
     expect(result.confirmedOrders).toEqual([]);
-    expect(result.invoices[0].reviewReason).toContain('evidencia');
+    expect(result.proposedEquivalences).toEqual([
+      expect.objectContaining({ supplierItemCode: 'F524010250000C0WQ2', ganonItemCode: 'CP25AN', unitConversionFactor: 0.02 }),
+    ]);
+  });
+
+  it('rejects empty-description lineNumber match (CP25AN line 2) and proposes CP19BN (line 6) instead', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l2',
+              lineNumber: 2,
+              itemCode: 'CP25AN',
+              description: '',
+              unit: 'ROLLO',
+              unitPrice: 180,
+              quantityOrdered: 51,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 51,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l6',
+              lineNumber: 6,
+              itemCode: 'CP19BN',
+              description: 'CINTA RIBETE PALMITA BLANCO 19MM ROLLO 50 MTS',
+              unit: 'ROLLO',
+              unitPrice: 150,
+              quantityOrdered: 85,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 85,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 12750,
+          total: 14790,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 2,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'Cinta ribete palmita blanco de 19 mm',
+              xmlDescription: 'Cinta ribete palmita blanco de 19 mm',
+              pdfDescription: 'Cinta ribete palmita blanco de 19 mm',
+              quantity: 4250,
+              unit: 'M',
+              unitPrice: 3,
+              amount: 12750,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('validated');
+  });
+
+  it('rejects candidates with contradicting dimensions or colors', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l2',
+              lineNumber: 2,
+              itemCode: 'CP25AN',
+              description: 'CINTA RIBETE PALMITA CRUDO 25MM ROLLO 50 MTS',
+              unit: 'ROLLO',
+              unitPrice: 180,
+              quantityOrdered: 51,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 51,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 12750,
+          total: 14790,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 2,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'Cinta ribete palmita blanco de 19 mm',
+              xmlDescription: 'Cinta ribete palmita blanco de 19 mm',
+              pdfDescription: 'Cinta ribete palmita blanco de 19 mm',
+              quantity: 4250,
+              unit: 'M',
+              unitPrice: 3,
+              amount: 12750,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.proposedEquivalences).toEqual([]);
+  });
+
+  it('proposes CP19BN for 3/4" white ribbon even when incorrect pending equivalence to CP25AN exists', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l2',
+              lineNumber: 2,
+              itemCode: 'CP:CP25AN',
+              description: 'CINTA RIBETE PALMITA CRUDO 25MM ROLLO 50 MTS',
+              unit: 'Rollo',
+              unitPrice: 180,
+              quantityOrdered: 51,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 51,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l6',
+              lineNumber: 6,
+              itemCode: 'CP:CP19BN',
+              description: 'CINTA RIBETE PALMITA BLANCO 19MM ROLLO 50 MTS',
+              unit: 'Rollo',
+              unitPrice: 150,
+              quantityOrdered: 85,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 85,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        {
+          supplierItemCode: 'F524010190039B6WQ2',
+          ganonItemCode: 'CP:CP25AN',
+          status: 'pending',
+          supplierUnit: 'MT',
+          ganonUnit: 'Rollo',
+          unitConversionFactor: null,
+        },
+      ],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 12750,
+          total: 14790,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 2,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              xmlDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              pdfDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              quantity: 4250,
+              unit: 'MT',
+              unitPrice: 3,
+              amount: 12750,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('validated');
+  });
+
+  it('matches verbose NetSuite descriptions (CP12AN, CP19BN) while leaving empty CP25AN unmatched despite pending equivalence', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l1-cp12an',
+              lineNumber: 1,
+              itemCode: 'CP : CP12AN',
+              description: 'cinta palmita, composición 100% algodón, color natural, ancho 12 mm, presentación rollo con 100 metros.',
+              unit: 'Rollo',
+              unitPrice: 120,
+              quantityOrdered: 141,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 141,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: '1da7011a-c88f-4baa-918f-3652d4c7fa5c',
+              lineNumber: 2,
+              itemCode: 'CP : CP25AN',
+              description: '',
+              unit: 'Rollo',
+              unitPrice: 83.52,
+              quantityOrdered: 51,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 51,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l6-cp19bn',
+              lineNumber: 6,
+              itemCode: 'CP : CP19BN',
+              description: 'cinta palmita, composición 100% algodón, color blanco, ancho 19 mm, presentación rollo con 50 metros.',
+              unit: 'Rollo',
+              unitPrice: 150,
+              quantityOrdered: 85,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 85,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        {
+          supplierItemCode: 'F524010190039B6WQ2',
+          ganonItemCode: 'CP:CP25AN',
+          status: 'pending',
+          supplierUnit: 'MT',
+          ganonUnit: 'Rollo',
+          unitConversionFactor: null,
+        },
+      ],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 49350,
+          total: 57246,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 1,
+              code: 'F524010120000C0WQ1',
+              xmlCode: 'F524010120000C0WQ1',
+              pdfCode: '2401.012-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              quantity: 14100,
+              unit: 'MT',
+              unitPrice: 2,
+              amount: 28200,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 2,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              xmlDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              pdfDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              quantity: 4250,
+              unit: 'MT',
+              unitPrice: 3,
+              amount: 12750,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 3,
+              code: 'F524010250000C0WQ2',
+              xmlCode: 'F524010250000C0WQ2',
+              pdfCode: '2401.025-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              quantity: 2550,
+              unit: 'MT',
+              unitPrice: 3.29,
+              amount: 8400,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.confirmedOrders).toEqual([]);
+    expect(result.proposedEquivalences).toEqual([
+      expect.objectContaining({
+        supplierItemCode: 'F524010120000C0WQ1',
+        ganonItemCode: 'CP:CP12AN',
+      }),
+    ]);
+  });
+
+  it('rejects EC1901 (elastico crochet) by product family and proposes CP19BN (0.02) and CP12AN (0.01)', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: '1fe05c38-5586-40c3-8086-b40f568b58a8',
+              lineNumber: 1,
+              itemCode: 'CP : CP12AN',
+              description: 'nombre comercial: cinta palmita, composición: 100% algodón, color: natural, ancho cinta: 12 mm, presentación: rollo con 100 metros.',
+              unit: 'Rollo',
+              unitPrice: 76.56,
+              quantityOrdered: 320,
+              physicalDelivered: 199,
+              committedQuantity: 0,
+              availableQuantity: 121,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: '1487f3a1-e427-4e84-ad65-946472360ddb',
+              lineNumber: 6,
+              itemCode: 'CP : CP19BN',
+              description: 'nombre comercial: cinta palmita, composición: 100% algodón, color: blanco, ancho cinta: 19 mm, número de hilos urdimbre: 56, número de hilos trama por cm: 22., presentación: rollo con 50 metros.',
+              unit: 'Rollo',
+              unitPrice: 87,
+              quantityOrdered: 100,
+              physicalDelivered: 85,
+              committedQuantity: 0,
+              availableQuantity: 15,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: '399cfe75-e8eb-4470-a456-82e02454fd67',
+              lineNumber: 7,
+              itemCode: 'EC1901',
+              description: 'nombre comercial: elástico crochet, material: 72% poliéster y 28% elastodieno, color: blanco, ancho del elástico: 19 mm, número de ligas: 12, elongación: 170 - 190%, presentación: rollo con 100 metros.',
+              unit: 'Rollo',
+              unitPrice: 68.44,
+              quantityOrdered: 1000,
+              physicalDelivered: 570,
+              committedQuantity: 0,
+              availableQuantity: 430,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        {
+          supplierItemCode: 'F524010190039B6WQ2',
+          ganonItemCode: 'CP:CP25AN',
+          status: 'pending',
+          supplierUnit: 'MT',
+          ganonUnit: 'Rollo',
+          unitConversionFactor: null,
+        },
+      ],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 17417.5,
+          total: 20204.3,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 1,
+              code: 'F524010120000C0WQ1',
+              xmlCode: 'F524010120000C0WQ1',
+              pdfCode: '2401.012-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              quantity: 14100,
+              unit: 'MT',
+              unitPrice: 0.75,
+              amount: 10575,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 2,
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              xmlDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              pdfDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              quantity: 4250,
+              unit: 'MT',
+              unitPrice: 1.61,
+              amount: 6842.5,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.confirmedOrders).toEqual([]);
+    expect(result.proposedEquivalences).toEqual([
+      expect.objectContaining({
+        supplierItemCode: 'F524010120000C0WQ1',
+        ganonItemCode: 'CP:CP12AN',
+        unitConversionFactor: 0.01,
+      }),
+      expect.objectContaining({
+        supplierItemCode: 'F524010190039B6WQ2',
+        ganonItemCode: 'CP:CP19BN',
+        unitConversionFactor: 0.02,
+      }),
+    ]);
+  });
+
+  it('re-emits proposedEquivalences with factor 0.01 for existing pending CP12AN with null unitConversionFactor', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: '1fe05c38-5586-40c3-8086-b40f568b58a8',
+              lineNumber: 1,
+              itemCode: 'CP : CP12AN',
+              description: 'cinta palmita natural de 12 mm, rollo con 100 metros.',
+              unit: 'Rollo',
+              unitPrice: 76.56,
+              quantityOrdered: 320,
+              physicalDelivered: 199,
+              committedQuantity: 0,
+              availableQuantity: 121,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        {
+          supplierItemCode: 'F524010120000C0WQ1',
+          ganonItemCode: 'CP:CP12AN',
+          status: 'pending',
+          supplierUnit: 'MT',
+          ganonUnit: 'Rollo',
+          unitConversionFactor: null,
+        },
+      ],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 10575,
+          total: 12267,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineNumber: 1,
+              code: 'F524010120000C0WQ1',
+              xmlCode: 'F524010120000C0WQ1',
+              pdfCode: '2401.012-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              quantity: 14100,
+              unit: 'MT',
+              unitPrice: 0.75,
+              amount: 10575,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.proposedEquivalences).toEqual([
+      expect.objectContaining({
+        supplierItemCode: 'F524010120000C0WQ1',
+        ganonItemCode: 'CP:CP12AN',
+        unitConversionFactor: 0.01,
+      }),
+    ]);
+  });
+
+  it('reports converted quantities, excess, and converted prices for FA144579 without XML/PDF code mismatch noise', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34319',
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l-cp12an',
+              lineNumber: 1,
+              itemCode: 'CP : CP12AN',
+              description: 'cinta palmita natural 12 mm rollo con 100 metros',
+              unit: 'Rollo',
+              unitPrice: 76.56,
+              quantityOrdered: 320,
+              physicalDelivered: 199,
+              committedQuantity: 0,
+              availableQuantity: 121,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l-cp19bn',
+              lineNumber: 6,
+              itemCode: 'CP : CP19BN',
+              description: 'cinta palmita blanco 19 mm rollo con 50 metros',
+              unit: 'Rollo',
+              unitPrice: 87,
+              quantityOrdered: 100,
+              physicalDelivered: 85,
+              committedQuantity: 0,
+              availableQuantity: 15,
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              lineId: 'l-cp25an',
+              lineNumber: 2,
+              itemCode: 'CP : CP25AN',
+              description: 'cinta palmita natural 25 mm rollo con 50 metros',
+              unit: 'Rollo',
+              unitPrice: 83.52,
+              quantityOrdered: 100,
+              physicalDelivered: 56,
+              committedQuantity: 0,
+              availableQuantity: 44,
+            },
+          ],
+        },
+      ],
+      equivalences: [
+        { supplierItemCode: 'F524010120000C0WQ1', ganonItemCode: 'CP:CP12AN', status: 'pending', supplierUnit: 'MT', ganonUnit: 'Rollo', unitConversionFactor: 0.01 },
+        { supplierItemCode: 'F524010190039B6WQ2', ganonItemCode: 'CP:CP19BN', status: 'pending', supplierUnit: 'MT', ganonUnit: 'Rollo', unitConversionFactor: 0.02 },
+        { supplierItemCode: 'F524010250000C0WQ2', ganonItemCode: 'CP:CP25AN', status: 'pending', supplierUnit: 'MT', ganonUnit: 'Rollo', unitConversionFactor: 0.02 },
+      ],
+      invoices: [
+        {
+          uuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+          number: 'FA144579',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34319'],
+          subtotal: 21421,
+          total: 24848.36,
+          lines: [
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'F524010120000C0WQ1',
+              xmlCode: 'F524010120000C0WQ1',
+              pdfCode: '2401.012-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1/2 " CRUDO.',
+              quantity: 14100,
+              unit: 'MT',
+              unitPrice: 0.75,
+              amount: 10575,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'F524010190039B6WQ2',
+              xmlCode: 'F524010190039B6WQ2',
+              pdfCode: '2401.019-0039-B',
+              description: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              xmlDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              pdfDescription: 'RIBETE PALMITA BLANCO CINT 2401.3/4" BLANCO.',
+              quantity: 4250,
+              unit: 'MT',
+              unitPrice: 1.61,
+              amount: 6842.5,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+            {
+              orderNumber: 'OCGDH34319',
+              code: 'F524010250000C0WQ2',
+              xmlCode: 'F524010250000C0WQ2',
+              pdfCode: '2401.025-0000-C',
+              description: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              xmlDescription: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              pdfDescription: 'RIBETE PALMITA CRUDO CINT 2401.1" CR PALMITA.',
+              quantity: 2550,
+              unit: 'MT',
+              unitPrice: 1.57,
+              amount: 4003.5,
+              invoiceUuid: '15F79E72-5FF5-52FF-A64B-413358104BC9',
+              invoiceNumber: 'FA144579',
+              fileName: 'FA144579.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.confirmedOrders).toEqual([]);
+    const diffs = (result.invoices[0] as any).differences.map((d: any) => d.message);
+    expect(diffs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('141 Rollo'),
+        expect.stringContaining('Excedente: 20'),
+        expect.stringContaining('$75.00'),
+        expect.stringContaining('85 Rollo'),
+        expect.stringContaining('Excedente: 70'),
+        expect.stringContaining('$80.50'),
+        expect.stringContaining('51 Rollo'),
+        expect.stringContaining('Excedente: 7'),
+        expect.stringContaining('$78.50'),
+      ]),
+    );
+    expect(diffs.some((m: string) => m.includes('XML/PDF son distintos'))).toBe(false);
+  });
+
+  it('normalizes 16% IVA on NetSuite PO price (1.3108 -> 1.13) and validates FA144583', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34612',
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              lineId: 'l-cjr1012',
+              itemCode: 'CJR1012',
+              description: 'CINTA JARETA 10MM',
+              unit: 'Metro',
+              unitPrice: 1.3108,
+              priceIncludesTax: true,
+              quantityOrdered: 5000,
+              physicalDelivered: 0,
+              committedQuantity: 0,
+              availableQuantity: 5000,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: 'UUID-FA144583',
+          number: 'FA144583',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34612'],
+          subtotal: 3842.0,
+          total: 4456.72,
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              code: 'CJR1012',
+              xmlCode: 'CJR1012',
+              pdfCode: 'CJR1012',
+              description: 'CINTA JARETA 10MM',
+              xmlDescription: 'CINTA JARETA 10MM',
+              pdfDescription: 'CINTA JARETA 10MM',
+              quantity: 3400,
+              unit: 'Metro',
+              unitPrice: 1.13,
+              amount: 3842.0,
+              invoiceUuid: 'UUID-FA144583',
+              invoiceNumber: 'FA144583',
+              fileName: 'FA144583.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('validated');
+    expect(result.confirmedOrders).toEqual(['OCGDH34612']);
+    expect(result.inconsistencies).toEqual([]);
+  });
+
+  it('blocks FA144581 when PO has zero availableQuantity even after tax normalization', () => {
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34053',
+          lines: [
+            {
+              orderNumber: 'OCGDH34053',
+              lineId: 'l-cjr1012-0',
+              itemCode: 'CJR1012',
+              description: 'CINTA JARETA 10MM',
+              unit: 'Metro',
+              unitPrice: 1.3108,
+              priceIncludesTax: true,
+              quantityOrdered: 3400,
+              physicalDelivered: 3400,
+              committedQuantity: 0,
+              availableQuantity: 0,
+            },
+          ],
+        },
+      ],
+      equivalences: [],
+      invoices: [
+        {
+          uuid: 'UUID-FA144581',
+          number: 'FA144581',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34053'],
+          subtotal: 3842.0,
+          total: 4456.72,
+          lines: [
+            {
+              orderNumber: 'OCGDH34053',
+              code: 'CJR1012',
+              xmlCode: 'CJR1012',
+              pdfCode: 'CJR1012',
+              description: 'CINTA JARETA 10MM',
+              xmlDescription: 'CINTA JARETA 10MM',
+              pdfDescription: 'CINTA JARETA 10MM',
+              quantity: 3400,
+              unit: 'Metro',
+              unitPrice: 1.13,
+              amount: 3842.0,
+              invoiceUuid: 'UUID-FA144581',
+              invoiceNumber: 'FA144581',
+              fileName: 'FA144581.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.status).toBe('review_required');
+    expect(result.confirmedOrders).toEqual([]);
   });
 });

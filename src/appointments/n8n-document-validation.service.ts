@@ -194,14 +194,39 @@ export class N8nDocumentValidationService {
       });
 
       const text = await response.text();
+      const contentType = response.headers?.get?.('content-type') || 'unknown';
+      const trimmed = text.replace(/^\uFEFF/, '').trim();
+      const bodyKind = !trimmed
+        ? 'empty'
+        : /^<!doctype|^<html/i.test(trimmed)
+          ? 'html'
+          : trimmed.startsWith('{') || trimmed.startsWith('[')
+            ? 'json'
+            : 'text';
+
       if (!response.ok) {
+        this.logger.warn(
+          `n8n respondió HTTP ${response.status} (redirected=${Boolean(response.redirected)}, contentType=${contentType}, bodyLength=${text.length}, bodyKind=${bodyKind})`,
+        );
         throw new Error(`n8n respondió ${response.status}: ${text.slice(0, 300)}`);
+      }
+
+      if (!trimmed) {
+        this.logger.warn(
+          `n8n respondió cuerpo vacío (HTTP ${response.status}, redirected=${Boolean(response.redirected)}, contentType=${contentType})`,
+        );
+        throw new Error('La respuesta de n8n no es un JSON válido.');
       }
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(text);
-      } catch {
+        parsed = JSON.parse(trimmed);
+      } catch (parseError) {
+        const parseMessage =
+          parseError instanceof Error ? parseError.message : String(parseError);
+        this.logger.warn(
+          `Error al interpretar JSON de n8n (HTTP ${response.status}, redirected=${Boolean(response.redirected)}, contentType=${contentType}, bodyLength=${text.length}, bodyKind=${bodyKind}, parseError=${parseMessage})`,
+        );
         throw new Error('La respuesta de n8n no es un JSON válido.');
       }
 
