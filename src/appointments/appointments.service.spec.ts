@@ -897,3 +897,259 @@ describe('AppointmentsService', () => {
     expect(queries.some((q) => q.includes("released_reason = 'reused_after_cancellation'"))).toBe(true);
   });
 });
+
+
+describe('Aceptacion excepcional de equivalencias', () => {
+  const supplierId = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+  const bookingId = 'b876aa54-673c-45ab-8c63-c06c267120d6';
+
+  const admin = {
+    role: 'admin',
+    subject: 'admin-test',
+  } as PortalAuthUser;
+
+  const validBody = {
+    supplierItemCode: 'PROV-001',
+    ganonItemCode: 'GANON-001',
+  };
+
+  function makeBooking() {
+    return {
+      id: bookingId,
+      supplier_id: supplierId,
+      status: 'pending_document_review',
+      order_numbers: ['OC-100'],
+      validation_result: {
+        estadoGeneral: 'DOCUMENTAL_VALIDADO',
+        comparison: {
+          documentValidationStatus: 'validated',
+          invoices: [{
+            unmatchedLines: [{
+              invoiceLine: {
+                code: 'PROV-001',
+                xmlCode: 'PROV-001',
+                quantity: 10,
+              },
+              diagnosticCandidates: [
+                {
+                  score: 5,
+                  lineId: 'line-1',
+                  itemCode: 'GANON-001',
+                  orderNumber: 'OC-100',
+                },
+                {
+                  score: -3,
+                  lineId: 'line-2',
+                  itemCode: 'GANON-002',
+                  orderNumber: 'OC-100',
+                },
+              ],
+            }],
+          }],
+        },
+      },
+    };
+  }
+
+  function setup() {
+    const booking = makeBooking();
+
+    const manager = {
+      query: jest.fn(async (query: unknown) => {
+        const sql = String(query);
+
+        if (sql.includes('pg_advisory_xact_lock')) {
+          return [];
+        }
+
+        if (sql.includes('FOR UPDATE')) {
+          return [{ id: bookingId }];
+        }
+
+        return [];
+      }),
+    };
+
+    const ds = {
+      query: jest.fn(async (..._args: unknown[]) => [booking]),
+      transaction: jest.fn(
+        async (callback: (manager: EntityManager) => Promise<unknown>) =>
+          callback(manager as unknown as EntityManager),
+      ),
+    };
+
+    const service = new AppointmentsService(
+      ds as unknown as DataSource,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+
+    const retry = jest
+      .spyOn(service, 'retryValidation')
+      .mockResolvedValue({
+        id: bookingId,
+        status: 'confirmed',
+      });
+
+    return { service, ds, manager, retry, booking };
+  }
+
+  it('acepta el candidato elegible y solicita revalidacion', async () => {
+    const { service, manager, retry } = setup();
+
+    const result = await service.acceptEquivalenceAndRevalidate(
+      admin,
+      bookingId,
+      validBody,
+    );
+
+    expect(manager.query).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'INSERT INTO supplier_item_code_equivalences',
+      ),
+      expect.any(Array),
+    );
+
+    expect(retry).toHaveBeenCalledWith(
+      admin,
+      bookingId,
+      true,
+    );
+
+    expect(result.status).toBe('confirmed');
+  });
+
+  it('rechaza un codigo GANON ajeno al candidato elegible', async () => {
+    const { service, ds, retry } = setup();
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        admin,
+        bookingId,
+        {
+          ...validBody,
+          ganonItemCode: 'GANON-999',
+        },
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('rechaza un codigo de proveedor ajeno a la factura', async () => {
+    const { service, ds } = setup();
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        admin,
+        bookingId,
+        {
+          ...validBody,
+          supplierItemCode: 'PROV-999',
+        },
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rechaza una cita previamente confirmada', async () => {
+    const { service, booking, ds } = setup();
+
+    booking.status = 'confirmed';
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        admin,
+        bookingId,
+        validBody,
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rechaza candidatos ambiguos', async () => {
+    const { service, booking, ds } = setup();
+
+    booking.validation_result.comparison.invoices[0]
+      .unmatchedLines[0].diagnosticCandidates[1].score = 5;
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        admin,
+        bookingId,
+        validBody,
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rechaza conversiones enviadas manualmente', async () => {
+    const { service, ds } = setup();
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        admin,
+        bookingId,
+        {
+          ...validBody,
+          unitConversionFactor: 100,
+        },
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rechaza la aprobacion desde CEDIS', async () => {
+    const { service, ds } = setup();
+
+    await expect(
+      service.acceptEquivalenceAndRevalidate(
+        { role: 'cedis' } as PortalAuthUser,
+        bookingId,
+        validBody,
+      ),
+    ).rejects.toThrow();
+
+    expect(ds.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rechaza al proveedor en produccion', async () => {
+    const { service, ds } = setup();
+
+    const previousEnv = process.env.NODE_ENV;
+    const previousFlag =
+      process.env.ALLOW_PROVIDER_EQUIVALENCE_APPROVAL;
+
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.ALLOW_PROVIDER_EQUIVALENCE_APPROVAL = 'true';
+
+      await expect(
+        service.acceptEquivalenceAndRevalidate(
+          { role: 'provider', supplierId } as PortalAuthUser,
+          bookingId,
+          validBody,
+        ),
+      ).rejects.toThrow();
+
+      expect(ds.transaction).not.toHaveBeenCalled();
+    } finally {
+      if (previousEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = previousEnv;
+      }
+
+      if (previousFlag === undefined) {
+        delete process.env.ALLOW_PROVIDER_EQUIVALENCE_APPROVAL;
+      } else {
+        process.env.ALLOW_PROVIDER_EQUIVALENCE_APPROVAL =
+          previousFlag;
+      }
+    }
+  });
+});

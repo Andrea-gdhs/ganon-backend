@@ -38,6 +38,11 @@ async consultarOrden(@Param('orderNumber') orderNumber: string) {
     return this.n8nIntegrationService.syncPurchaseOrder(body);
   }
 
+  @Post('purchase-orders/sync-complete')
+  async syncCompletePurchaseOrders(@Body() body: unknown) {
+    return this.n8nIntegrationService.syncCompletePurchaseOrders(body);
+  }
+
   @Post('purchase-orders/update-status')
   async updatePurchaseOrderStatuses(@Body() body: unknown) {
     return this.n8nIntegrationService.updatePurchaseOrderStatuses(body);

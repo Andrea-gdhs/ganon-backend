@@ -1371,4 +1371,83 @@ describe('compareInvoiceAnalyses', () => {
     expect(result.status).toBe('review_required');
     expect(result.confirmedOrders).toEqual([]);
   });
+
+  it('does not auto-propose F56813010914AX -> CJR1012 when descriptions differ, but validates once approved', () => {
+    const baseInput = {
+      expectedSupplierRfc: 'AAA010101AAA',
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34612',
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              lineId: 'l-cjr1012-3',
+              lineNumber: 3,
+              itemCode: 'CJR1012',
+              description: 'cinta plana para jareta, material 100% poliéster, color azul cielo, ancho 10 mm, presentación rollo con 200 metros.',
+              unit: 'Metro',
+              unitPrice: 1.3108,
+              priceIncludesTax: true,
+              quantityOrdered: 12000,
+              physicalDelivered: 3400,
+              committedQuantity: 0,
+              availableQuantity: 8600,
+            },
+          ],
+        },
+      ],
+      invoices: [
+        {
+          uuid: 'UUID-FA144583-NEW',
+          number: 'FA144583',
+          supplierRfc: 'AAA010101AAA',
+          receiverRfc: 'GAN010101GAN',
+          orderNumbers: ['OCGDH34612'],
+          subtotal: 3842,
+          total: 4456.72,
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              code: 'F56813010914AX',
+              xmlCode: 'F56813010914AX',
+              pdfCode: '6813.010-914A-X',
+              description: 'CORDON TRNZ BRD38CEIL64 CIELO',
+              xmlDescription: 'CORDON TRNZ BRD38CEIL64 CIELO',
+              pdfDescription: 'CORDON TRENZADO BRD38CEIL64',
+              quantity: 3400,
+              unit: 'MT',
+              unitPrice: 1.13,
+              amount: 3842,
+              invoiceUuid: 'UUID-FA144583-NEW',
+              invoiceNumber: 'FA144583',
+              fileName: 'FA144583.xml',
+            },
+          ],
+        },
+      ],
+    };
+
+    const unapproved = compareInvoiceAnalyses({ ...baseInput, equivalences: [] });
+    expect(unapproved.status).toBe('review_required');
+    expect(unapproved.proposedEquivalences).toEqual([]);
+    expect((unapproved.invoices[0] as any).unmatchedLines[0].diagnosticCandidates).toEqual([
+      expect.objectContaining({
+        itemCode: 'CJR1012',
+        matchedCriteria: expect.arrayContaining(['color (AZUL_CIELO)', 'unidad (Metro)', 'saldo disponible (8600)']),
+      }),
+    ]);
+
+    const approved = compareInvoiceAnalyses({
+      ...baseInput,
+      equivalences: [
+        {
+          supplierItemCode: 'F56813010914AX',
+          ganonItemCode: 'CJR1012',
+          status: 'approved',
+        },
+      ],
+    });
+    expect(approved.status).toBe('validated');
+    expect(approved.confirmedOrders).toEqual(['OCGDH34612']);
+  });
 });

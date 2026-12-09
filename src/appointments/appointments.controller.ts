@@ -134,4 +134,13 @@ export class AppointmentsController {
   retryValidation(@Req() request: Request, @Param('id') id: string) {
     return this.appointments.retryValidation(currentUser(request), id);
   }
+
+  @Post(':id/accept-equivalence')
+  acceptEquivalence(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.appointments.acceptEquivalenceAndRevalidate(currentUser(request), id, body);
+  }
 }

@@ -597,8 +597,28 @@ export class AppointmentsService {
   async retryValidation(
     user: PortalAuthUser,
     id: string,
+    approvedEquivalence = false,
   ): Promise<Record<string, unknown>> {
-    const supplierId = this.requireProvider(user);
+    let supplierId: string;
+
+    if (approvedEquivalence && user.role === 'admin') {
+      this.requireUuid(id, 'La cita');
+
+      const authorizedRows = await this.dataSource.query(
+        `SELECT supplier_id::text AS supplier_id
+         FROM portal_appointment_bookings
+         WHERE id = $1::uuid`,
+        [id],
+      ) as Array<{ supplier_id: string }>;
+
+      if (!authorizedRows[0]) {
+        throw new NotFoundException('No se encontro la cita.');
+      }
+
+      supplierId = authorizedRows[0].supplier_id;
+    } else {
+      supplierId = this.requireProvider(user);
+    }
     this.requireUuid(id, 'La cita');
 
     const rawBookingRows = await this.dataSource.query(
@@ -618,7 +638,7 @@ export class AppointmentsService {
     if (!storedBooking) {
       throw new NotFoundException('No se encontró la cita solicitada.');
     }
-    if (storedBooking.status !== 'validation_error') {
+    if (storedBooking.status !== 'validation_error' && !(approvedEquivalence && storedBooking.status === 'pending_document_review')) {
       throw new ConflictException(
         `Solo se puede reintentar una cita en estado validation_error (estado actual: ${storedBooking.status}).`,
       );
@@ -641,7 +661,11 @@ export class AppointmentsService {
 
     if (!docRows.length) {
       const errorMessage = 'No hay documentos guardados para reintentar la validación.';
-      await this.retainRetryValidationError(id, supplierId, errorMessage);
+      if (storedBooking.status === 'validation_error') {
+          await this.retainRetryValidationError(id, supplierId, errorMessage);
+        } else {
+          throw new BadRequestException(errorMessage);
+        }
       throw new BadRequestException(`${errorMessage} La cita conserva el estado validation_error.`);
     }
 
@@ -655,7 +679,11 @@ export class AppointmentsService {
         if (!buffer.length) throw new Error('El archivo está vacío.');
       } catch {
         const errorMessage = `No se pudo leer el documento "${doc.file_name}" para reintentar la validación.`;
-        await this.retainRetryValidationError(id, supplierId, errorMessage);
+        if (storedBooking.status === 'validation_error') {
+          await this.retainRetryValidationError(id, supplierId, errorMessage);
+        } else {
+          throw new BadRequestException(errorMessage);
+        }
         throw new BadRequestException(
           `${errorMessage} La cita conserva el estado validation_error.`,
         );
@@ -681,11 +709,11 @@ export class AppointmentsService {
            updated_at = NOW()
        WHERE id = $1::uuid
          AND supplier_id = $2::uuid
-         AND status = 'validation_error'
+         AND status = $4
        RETURNING id::text AS id, supplier_id::text AS supplier_id,
                  order_numbers, validation_result, appointment_date::text AS date,
                  appointment_time::text AS time, status`,
-      [id, supplierId, validationAttemptId],
+      [id, supplierId, validationAttemptId, storedBooking.status],
     );
     const rows = (Array.isArray(rawRows?.[0]) ? rawRows[0] : rawRows) as Array<
       Record<string, unknown> & { order_numbers: string[] }
@@ -1420,6 +1448,256 @@ export class AppointmentsService {
     }
   }
 
+  async acceptEquivalenceAndRevalidate(
+    user: PortalAuthUser,
+    id: string,
+    value: unknown,
+  ): Promise<Record<string, unknown>> {
+    this.requireUuid(id, 'La cita');
+    const role = String(user.role || '').toLowerCase();
+    const isAdminOrBuyer = role === 'admin';
+    const allowProviderDev =
+      role === 'provider' &&
+      process.env.ALLOW_PROVIDER_EQUIVALENCE_APPROVAL === 'true' &&
+      process.env.NODE_ENV === 'development';
+    if (!isAdminOrBuyer && !allowProviderDev) {
+      throw new ForbiddenException('No tienes permisos para aprobar equivalencias de artículos.');
+    }
+
+    const body = isRecord(value) ? value : {};
+    const supplierItemCode = String(body.supplierItemCode ?? '').trim();
+    const ganonItemCode = String(body.ganonItemCode ?? '').trim();
+    if (!supplierItemCode || !ganonItemCode) {
+      throw new BadRequestException('Debes indicar el código del proveedor y el código GANON.');
+    }
+    const supplierCodeNorm = this.normalizeCode(supplierItemCode);
+    const ganonCodeNorm = this.normalizeCode(ganonItemCode);
+    if (!supplierCodeNorm || !ganonCodeNorm || supplierCodeNorm === ganonCodeNorm) {
+      throw new BadRequestException('Los códigos de equivalencia no son válidos.');
+    }
+
+    const actor = user.subject || user.id || role;
+    const rows = (await this.dataSource.query(
+      `SELECT id::text AS id, supplier_id::text AS supplier_id, status, validation_result, order_numbers
+       FROM portal_appointment_bookings
+       WHERE id = $1::uuid`,
+      [id],
+    )) as Array<{ id: string; supplier_id: string; status: string; validation_result: unknown; order_numbers: string[] }>;
+    const booking = rows[0];
+    if (!booking) throw new NotFoundException('No se encontró la cita.');
+    if (role === 'provider' && user.supplierId !== booking.supplier_id) {
+      throw new ForbiddenException('No puedes modificar citas de otro proveedor.');
+    }
+    if (booking.status !== 'pending_document_review') {
+      throw new ConflictException('Solo se pueden aceptar equivalencias en citas pendientes de revisión documental.');
+    }
+
+    const validationResult = isRecord(booking.validation_result)
+      ? booking.validation_result
+      : {};
+
+    const comparison = isRecord(validationResult.comparison)
+      ? validationResult.comparison
+      : {};
+
+    if (
+      validationResult.estadoGeneral !== 'DOCUMENTAL_VALIDADO' ||
+      comparison.documentValidationStatus !== 'validated'
+    ) {
+      throw new BadRequestException(
+        'Los documentos no cuentan con una validacion satisfactoria.',
+      );
+    }
+
+    const invoices = Array.isArray(comparison.invoices)
+      ? comparison.invoices
+      : [];
+
+    const authorizedOrders = Array.isArray(booking.order_numbers)
+      ? booking.order_numbers
+      : [];
+
+    const eligibleCandidate = invoices.some((invoice: unknown) => {
+      if (!isRecord(invoice)) return false;
+
+      const unmatchedLines = Array.isArray(invoice.unmatchedLines)
+        ? invoice.unmatchedLines
+        : [];
+
+      return unmatchedLines.some((line: unknown) => {
+        if (!isRecord(line) || !isRecord(line.invoiceLine)) {
+          return false;
+        }
+
+        const invoiceLine = line.invoiceLine;
+
+        const codes = [
+          invoiceLine.xmlCode,
+          invoiceLine.code,
+          invoiceLine.pdfCode,
+        ].map((code) => this.normalizeCode(code));
+
+        if (!codes.includes(supplierCodeNorm)) {
+          return false;
+        }
+
+        const candidates = Array.isArray(line.diagnosticCandidates)
+          ? line.diagnosticCandidates.filter(isRecord)
+          : [];
+
+        const best = candidates[0];
+
+        if (!best || !best.lineId) return false;
+
+        if (
+          !Number.isFinite(Number(best.score)) ||
+          Number(best.score) <= 0
+        ) {
+          return false;
+        }
+
+        if (
+          !candidates.slice(1).every(
+            (candidate) =>
+              Number.isFinite(Number(candidate.score)) &&
+              Number(candidate.score) < 0,
+          )
+        ) {
+          return false;
+        }
+
+        if (this.normalizeCode(best.itemCode) !== ganonCodeNorm) {
+          return false;
+        }
+
+        const orderNumber = this.normalizeCode(best.orderNumber);
+
+        return authorizedOrders.some(
+          (order) => this.normalizeCode(order) === orderNumber,
+        );
+      });
+    });
+
+    if (!eligibleCandidate) {
+      throw new BadRequestException(
+        'La equivalencia no corresponde a un candidato elegible de esta cita.',
+      );
+    }
+
+    if (
+      body.unitConversionFactor != null ||
+      body.supplierUnit != null ||
+      body.ganonUnit != null
+    ) {
+      throw new BadRequestException(
+        'No se permite modificar conversiones de unidades desde esta solicitud.',
+      );
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+        [
+          booking.supplier_id,
+          `equivalence:${supplierCodeNorm}`,
+        ],
+      );
+
+      const lockedBookings = (await manager.query(
+        `SELECT id::text AS id
+         FROM portal_appointment_bookings
+         WHERE id = $1::uuid
+           AND supplier_id = $2::uuid
+           AND status = 'pending_document_review'
+           AND validation_result::jsonb = $3::jsonb
+           AND order_numbers = $4::text[]
+         FOR UPDATE`,
+        [
+          id,
+          booking.supplier_id,
+          JSON.stringify(booking.validation_result),
+          booking.order_numbers,
+        ],
+      )) as Array<{ id: string }>;
+
+      if (!lockedBookings[0]) {
+        throw new ConflictException(
+          'La cita o su diagnostico cambio. Actualiza el portal antes de continuar.',
+        );
+      }
+
+      const conflicts = (await manager.query(
+        `SELECT id
+         FROM supplier_item_code_equivalences
+         WHERE supplier_id = $1::uuid
+           AND supplier_item_code_normalized = $2
+           AND ganon_item_code_normalized <> $3
+           AND status = 'approved'
+         LIMIT 1`,
+        [booking.supplier_id, supplierCodeNorm, ganonCodeNorm],
+      )) as Array<{ id: string }>;
+      if (conflicts.length > 0) {
+        throw new ConflictException('Ya existe una equivalencia aprobada contradictoria para este proveedor y código.');
+      }
+
+      const existing = (await manager.query(
+        `SELECT id::text AS id, status
+         FROM supplier_item_code_equivalences
+         WHERE supplier_id = $1::uuid
+           AND supplier_item_code_normalized = $2
+           AND ganon_item_code_normalized = $3
+         LIMIT 1`,
+        [booking.supplier_id, supplierCodeNorm, ganonCodeNorm],
+      )) as Array<{ id: string; status: string }>;
+
+      if (existing[0]) {
+        await manager.query(
+          `UPDATE supplier_item_code_equivalences
+           SET status = 'approved',
+               approved_by = $2,
+               approved_at = NOW(),
+               supplier_unit = COALESCE(supplier_unit, $3),
+               ganon_unit = COALESCE(ganon_unit, $4),
+               unit_conversion_factor = COALESCE(unit_conversion_factor, $5)
+           WHERE id = $1::uuid`,
+          [
+            existing[0].id,
+            actor,
+            body.supplierUnit ? String(body.supplierUnit) : null,
+            body.ganonUnit ? String(body.ganonUnit) : null,
+            body.unitConversionFactor !== undefined && body.unitConversionFactor !== null
+              ? Number(body.unitConversionFactor)
+              : null,
+          ],
+        );
+      } else {
+        await manager.query(
+          `INSERT INTO supplier_item_code_equivalences
+             (id, supplier_id, supplier_item_code, supplier_item_code_normalized,
+              ganon_item_code, ganon_item_code_normalized, status, created_by, approved_by, approved_at,
+              supplier_unit, ganon_unit, unit_conversion_factor)
+           VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'approved', $7, $7, NOW(), $8, $9, $10)`,
+          [
+            randomUUID(),
+            booking.supplier_id,
+            supplierItemCode,
+            supplierCodeNorm,
+            ganonItemCode,
+            ganonCodeNorm,
+            actor,
+            body.supplierUnit ? String(body.supplierUnit) : null,
+            body.ganonUnit ? String(body.ganonUnit) : null,
+            body.unitConversionFactor !== undefined && body.unitConversionFactor !== null
+              ? Number(body.unitConversionFactor)
+              : null,
+          ],
+        );
+      }
+    });
+
+    return this.retryValidation(user, id, true);
+  }
+
   async saveReceipt(
     user: PortalAuthUser,
     id: string,
@@ -1854,6 +2132,9 @@ export class AppointmentsService {
               COALESCE(pol.unit, '') AS unit,
               COALESCE(pol.unit_price, 0)::numeric AS unit_price,
               COALESCE(pol.amount, 0)::numeric AS amount,
+              COALESCE(pol.is_closed, false) AS is_closed,
+              pol.netsuite_quantity_pending::numeric AS netsuite_quantity_pending,
+              po.status AS po_status,
               COALESCE(pol.quantity_ordered, 0)::numeric AS quantity_ordered,
               GREATEST(
                 COALESCE(pol.quantity_received, 0),
@@ -1883,6 +2164,9 @@ export class AppointmentsService {
       unit_price: string;
       amount: string;
       quantity_ordered: string;
+      is_closed?: boolean;
+      netsuite_quantity_pending?: string | null;
+      po_status?: string | null;
       physical_delivered: string;
     }>;
 

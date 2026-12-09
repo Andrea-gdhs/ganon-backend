@@ -768,7 +768,13 @@ export class N8nIntegrationService {
         });
       }
 
-      for (const line of input.lines) {
+      const suitelet2Check = (await manager.query(
+        `SELECT COUNT(*)::int AS cnt FROM purchase_order_lines WHERE purchase_order_id = $1 AND sync_source = 'suitelet_2'`,
+        [order.id],
+      )) as Array<{ cnt?: number | string }>;
+      const hasSuitelet2Lines = Number(suitelet2Check[0]?.cnt || 0) > 0;
+
+      for (const line of hasSuitelet2Lines ? [] : input.lines) {
         const itemNeedle = (line.itemId ?? line.sku ?? '')
           .trim()
           .toUpperCase()
@@ -1344,10 +1350,15 @@ export class N8nIntegrationService {
           const ordered = Number(row.quantity_ordered || 0);
           const physicalDelivered = Number(row.physical_delivered || 0);
           const committed = otherCommittedByLine.get(row.line_id) || 0;
-          const availableQuantity = Math.max(
-            0,
-            ordered - physicalDelivered - committed,
+          const isTerminalPo = ['closed', 'delivered', 'received_pending_billing'].includes(
+            String(row.po_status || '').toLowerCase(),
           );
+          const baseAvailable =
+            row.netsuite_quantity_pending !== null && row.netsuite_quantity_pending !== undefined
+              ? Math.min(ordered - physicalDelivered, Number(row.netsuite_quantity_pending))
+              : ordered - physicalDelivered;
+          const availableQuantity =
+            row.is_closed || isTerminalPo ? 0 : Math.max(0, baseAvailable - committed);
           return {
             lineId: row.line_id,
             lineNumber:
@@ -1378,6 +1389,300 @@ export class N8nIntegrationService {
       orders,
       missingOrders,
       unauthorizedOrders,
+    };
+  }
+
+  async syncCompletePurchaseOrders(value: unknown): Promise<RecordData> {
+    const dryRun = isRecord(value) && Boolean((value as RecordData).dryRun);
+    const rawRows: RecordData[] = Array.isArray(value)
+      ? (value as RecordData[])
+      : isRecord(value) && Array.isArray((value as RecordData).lines)
+        ? ((value as RecordData).lines as RecordData[])
+        : isRecord(value) && Array.isArray((value as RecordData).orders)
+          ? ((value as RecordData).orders as RecordData[])
+          : [];
+
+    if (!rawRows.length) {
+      throw new BadRequestException('No se recibieron partidas para sincronizar desde Suitelet 2.');
+    }
+
+    const mapGeneralStatus = (raw: string): string => {
+      const s = raw.trim().toLowerCase();
+      if (s.includes('cerrada') || s === 'closed') return 'closed';
+      if (s.includes('totalmente facturada') || s.includes('fully billed')) return 'delivered';
+      if (s.includes('parcialmente') || s.includes('partially received')) return 'partially_received';
+      if (s.includes('facturación pendiente') || s.includes('pending bill')) return 'received_pending_billing';
+      if (s.includes('recepción pendiente') || s.includes('pending receipt')) return 'pending';
+      return 'pending';
+    };
+
+    const parseNsDate = (raw: unknown): string | null => {
+      const s = String(raw ?? '').trim();
+      if (!s) return null;
+      const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      if (dmy) {
+        return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+      }
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+      return null;
+    };
+
+    const byOrder = new Map<string, RecordData[]>();
+    for (const row of rawRows) {
+      const rawOc = String(row['Orden de compra'] ?? row.ordenCompra ?? row.poNumber ?? '').trim();
+      const oc = rawOc.includes('|') ? rawOc.split('|').pop()!.trim() : rawOc;
+      if (!oc) continue;
+      const arr = byOrder.get(oc) || [];
+      arr.push(row);
+      byOrder.set(oc, arr);
+    }
+
+    const conflicts: Array<RecordData> = [];
+    const discrepancies: Array<RecordData> = [];
+    let existingOrders = 0;
+    let createdOrders = 0;
+    let skippedOrders = 0;
+    let reconciledLines = 0;
+    let insertedLines = 0;
+    let updatedLines = 0;
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const [poNumber, rows] of byOrder.entries()) {
+        const first = rows[0];
+        const generalStatus = String(first['Estado general OC'] ?? first.estadoGeneralOC ?? '').trim();
+        const rawCurrency = String(first['Moneda'] ?? first['Currency'] ?? first.moneda ?? '').trim().toUpperCase();
+        const currency = rawCurrency === 'MEX' ? 'MXN' : (rawCurrency || null);
+        const expectedDate = parseNsDate(first['Fecha estimada de llegada'] ?? first.fechaEstimadaLlegada);
+        const mappedStatus = generalStatus ? mapGeneralStatus(generalStatus) : null;
+        const vendorId = String(first['ID Proveedor'] ?? first.idProveedor ?? '').trim();
+        const supplierName = String(first['Proveedor'] ?? first.proveedor ?? '').trim();
+
+        const poRows = (await manager.query(
+          `SELECT id::text AS id
+           FROM purchase_orders
+           WHERE UPPER(TRIM(po_number)) = UPPER(TRIM($1))
+           LIMIT 1`,
+          [poNumber],
+        )) as Array<{ id: string }>;
+
+        let poId = poRows[0]?.id || '';
+        if (!poId) {
+          const supplierRows = (await manager.query(
+            `SELECT id::text AS id, COALESCE(netsuite_vendor_id, '') AS netsuite_vendor_id
+             FROM suppliers
+             WHERE active = true
+               AND (
+                 ($1 <> '' AND TRIM(COALESCE(netsuite_vendor_id, '')) = $1)
+                 OR ($1 = '' AND $2 <> '' AND UPPER(TRIM(name)) = UPPER(TRIM($2)))
+               )
+             LIMIT 1`,
+            [vendorId, supplierName],
+          )) as Array<{ id: string; netsuite_vendor_id: string }>;
+
+          if (!supplierRows[0]) {
+            skippedOrders += 1;
+            conflicts.push({ poNumber, supplierName, vendorId, reason: 'Proveedor no encontrado o inactivo en el portal' });
+            continue;
+          }
+          createdOrders += 1;
+          if (dryRun) {
+            for (const r of rows) {
+              const netsuiteLineId = String(r['ID de línea'] ?? r.idLinea ?? r.netsuiteLineId ?? '').trim();
+              const itemCode = String(r['Artículo'] ?? r.articulo ?? r.itemCode ?? '').trim();
+              if (!netsuiteLineId || !itemCode) {
+                conflicts.push({ poNumber, itemCode, reason: 'Falta ID de línea de NetSuite o código de artículo' });
+                continue;
+              }
+              insertedLines += 1;
+            }
+            continue;
+          }
+
+          const netsuiteInternalId = vendorId ? `${vendorId}|${poNumber}` : `${supplierRows[0].id}|${poNumber}`;
+          const insertedPo = (await manager.query(
+            `INSERT INTO purchase_orders
+               (id, supplier_id, po_number, netsuite_internal_id, status, netsuite_general_status, currency,
+                expected_delivery_date, initial_expected_delivery_date, status_source, created_at, updated_at)
+             VALUES (gen_random_uuid(), $1::uuid, $2, $3, $4, $5, $6, $7::date, $7::date, 'netsuite', NOW(), NOW())
+             ON CONFLICT (netsuite_internal_id) DO NOTHING
+             RETURNING id::text AS id`,
+            [supplierRows[0].id, poNumber, netsuiteInternalId, mappedStatus || 'pending', generalStatus || null, currency, expectedDate],
+          )) as Array<{ id: string }>;
+          poId = insertedPo[0]?.id || '';
+          if (!poId) {
+            const fallbackPo = (await manager.query(
+              `SELECT id::text AS id FROM purchase_orders WHERE UPPER(TRIM(po_number)) = UPPER(TRIM($1)) AND supplier_id = $2::uuid LIMIT 1`,
+              [poNumber, supplierRows[0].id],
+            )) as Array<{ id: string }>;
+            poId = fallbackPo[0]?.id || '';
+          }
+        } else {
+          existingOrders += 1;
+        }
+
+        if (mappedStatus || generalStatus || currency || expectedDate) {
+          if (!dryRun) {
+            await manager.query(
+              `UPDATE purchase_orders
+               SET status = COALESCE($2, status),
+                   netsuite_general_status = COALESCE($3, netsuite_general_status),
+                   currency = COALESCE($4, currency),
+                   expected_delivery_date = COALESCE(expected_delivery_date, $5::date),
+                   initial_expected_delivery_date = COALESCE(initial_expected_delivery_date, $5::date),
+                   updated_at = NOW()
+               WHERE id = $1::uuid`,
+              [poId, mappedStatus, generalStatus || null, currency, expectedDate],
+            );
+          }
+        }
+
+        for (const r of rows) {
+          const netsuiteLineId = String(r['ID de línea'] ?? r.idLinea ?? r.netsuiteLineId ?? '').trim();
+          const itemCode = String(r['Artículo'] ?? r.articulo ?? r.itemCode ?? '').trim();
+          const description = String(r['Descripción'] ?? r.descripcion ?? r.description ?? '').trim();
+          const unit = String(r['Unidades'] ?? r.unidades ?? r.unit ?? '').trim();
+          const qtyOrdered = Number(r['Cantidad Ordenada'] ?? r.cantidadOrdenada ?? r.quantityOrdered ?? 0);
+          const qtyReceived = Number(r['Cantidad Recibida'] ?? r.cantidadRecibida ?? r.quantityReceived ?? 0);
+          const qtyPendingNs = Number(r['Cantidad Pendiente por Recibir'] ?? r.cantidadPendiente ?? r.quantityPending ?? 0);
+          const amountOrdered = Number(r['Importe Ordenado'] ?? r.importeOrdenado ?? r.amount ?? 0);
+          const unitPrice = qtyOrdered > 0 ? Number((amountOrdered / qtyOrdered).toFixed(6)) : 0;
+          const closedRaw = r['Cerrado'] ?? r.cerrado ?? r.isClosed ?? false;
+          const isClosed = closedRaw === true || String(closedRaw).trim().toLowerCase() === 'sí' || String(closedRaw).trim().toLowerCase() === 'si' || String(closedRaw).trim().toLowerCase() === 'true';
+
+          if (!netsuiteLineId || !itemCode) {
+            conflicts.push({ poNumber, itemCode, reason: 'Falta ID de línea de NetSuite o código de artículo' });
+            continue;
+          }
+
+          const computedPending = Math.max(0, qtyOrdered - qtyReceived);
+          let discrepancyNote: string | null = null;
+          if (Math.abs(qtyPendingNs - computedPending) > 0.0001) {
+            discrepancyNote = `NetSuite pendiente=${qtyPendingNs} vs (ordenada-recibida)=${computedPending}`;
+            discrepancies.push({ poNumber, netsuiteLineId, itemCode, netsuitePending: qtyPendingNs, computedPending });
+          }
+
+          const lineStatus = isClosed
+            ? 'closed'
+            : qtyReceived >= qtyOrdered
+              ? 'received'
+              : qtyReceived > 0
+                ? 'partial'
+                : 'pending';
+
+          const existingByNsId = (await manager.query(
+            `SELECT id::text AS id
+             FROM purchase_order_lines
+             WHERE purchase_order_id = $1::uuid AND netsuite_line_id = $2
+             LIMIT 1`,
+            [poId, netsuiteLineId],
+          )) as Array<{ id: string }>;
+
+          if (existingByNsId[0]) {
+            if (!dryRun) {
+              await manager.query(
+                `UPDATE purchase_order_lines
+                 SET item_name = $2,
+                     description = CASE WHEN NULLIF(TRIM($3), '') IS NOT NULL THEN $3 ELSE description END,
+                     unit = COALESCE(NULLIF($4, ''), unit),
+                     quantity_ordered = $5,
+                     quantity_received = $6,
+                     unit_price = $7,
+                     amount = $8,
+                     is_closed = $9,
+                     netsuite_quantity_pending = $10,
+                     line_status = $11,
+                     sync_source = 'suitelet_2',
+                     pending_discrepancy_note = $12,
+                     updated_at = NOW()
+                 WHERE id = $1::uuid`,
+                [existingByNsId[0].id, itemCode, description, unit, qtyOrdered, qtyReceived, unitPrice, amountOrdered, isClosed, qtyPendingNs, lineStatus, discrepancyNote],
+              );
+            }
+            updatedLines += 1;
+            continue;
+          }
+
+          const synMatches = (await manager.query(
+            `SELECT id::text AS id, COALESCE(unit, '') AS unit, COALESCE(quantity_ordered, 0)::numeric AS quantity_ordered, COALESCE(description, '') AS description
+             FROM purchase_order_lines
+             WHERE purchase_order_id = $1::uuid
+               AND (netsuite_line_id IS NULL OR TRIM(netsuite_line_id) = '' OR netsuite_line_id LIKE 'SYN-%')
+               AND UPPER(REGEXP_REPLACE(TRIM(item_name), '\\s+', '', 'g')) = UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))`,
+            [poId, itemCode],
+          )) as Array<{ id: string; unit: string; quantity_ordered: string; description: string }>;
+
+          let chosenSyn = synMatches.length === 1 ? synMatches[0] : null;
+          if (!chosenSyn && synMatches.length > 1) {
+            const refined = synMatches.filter((m) =>
+              Number(m.quantity_ordered) === qtyOrdered &&
+              (!unit || !m.unit || m.unit.trim().toLowerCase() === unit.trim().toLowerCase()),
+            );
+            if (refined.length === 1) chosenSyn = refined[0];
+          }
+
+          if (chosenSyn) {
+            if (!dryRun) {
+              await manager.query(
+                `UPDATE purchase_order_lines
+                 SET netsuite_line_id = $2,
+                     description = CASE WHEN NULLIF(TRIM($3), '') IS NOT NULL THEN $3 ELSE description END,
+                     unit = COALESCE(NULLIF($4, ''), unit),
+                     quantity_ordered = $5,
+                     quantity_received = $6,
+                     unit_price = $7,
+                     amount = $8,
+                     is_closed = $9,
+                     netsuite_quantity_pending = $10,
+                     line_status = $11,
+                     sync_source = 'suitelet_2',
+                     pending_discrepancy_note = $12,
+                     updated_at = NOW()
+                 WHERE id = $1::uuid`,
+                [chosenSyn.id, netsuiteLineId, description, unit, qtyOrdered, qtyReceived, unitPrice, amountOrdered, isClosed, qtyPendingNs, lineStatus, discrepancyNote],
+              );
+            }
+            reconciledLines += 1;
+          } else if (synMatches.length > 1) {
+            conflicts.push({ poNumber, netsuiteLineId, itemCode, reason: `Múltiples líneas sintéticas (${synMatches.length}) ambiguas para reconciliar` });
+          } else {
+            if (!dryRun) {
+              await manager.query(
+                `INSERT INTO purchase_order_lines
+                   (id, purchase_order_id, netsuite_line_id, item_name, description, unit,
+                    quantity_ordered, quantity_received, unit_price, amount,
+                    is_closed, netsuite_quantity_pending, line_status, sync_source, pending_discrepancy_note)
+                 VALUES (gen_random_uuid(), $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'suitelet_2', $13)`,
+                [poId, netsuiteLineId, itemCode, description, unit, qtyOrdered, qtyReceived, unitPrice, amountOrdered, isClosed, qtyPendingNs, lineStatus, discrepancyNote],
+              );
+            }
+            insertedLines += 1;
+          }
+        }
+
+        if (!dryRun && poId) {
+          await manager.query(
+            `UPDATE purchase_orders
+             SET total_amount = COALESCE((SELECT SUM(amount) FROM purchase_order_lines WHERE purchase_order_id = $1::uuid), 0),
+                 updated_at = NOW()
+             WHERE id = $1::uuid`,
+            [poId],
+          );
+        }
+      }
+    });
+
+    return {
+      mode: dryRun ? 'dry-run' : 'apply',
+      receivedOrders: byOrder.size,
+      existingOrders,
+      createdOrders,
+      skippedOrders,
+      syncedOrders: existingOrders + createdOrders,
+      updatedLines,
+      reconciledLines,
+      insertedLines,
+      conflicts,
+      discrepancies,
     };
   }
 }

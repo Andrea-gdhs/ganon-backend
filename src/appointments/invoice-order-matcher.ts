@@ -320,18 +320,28 @@ function extractColors(text: string): string[] {
     NEGRO: 'NEGRO',
     NEGRA: 'NEGRO',
     AZUL: 'AZUL',
+    CIELO: 'AZUL_CIELO',
+    CELESTE: 'AZUL_CIELO',
+    CEIL: 'AZUL_CIELO',
     ROJO: 'ROJO',
     ROJA: 'ROJO',
     VERDE: 'VERDE',
     AMARILLO: 'AMARILLO',
     AMARILLA: 'AMARILLO',
+    NARANJA: 'NARANJA',
     GRIS: 'GRIS',
     BEIGE: 'BEIGE',
     CAFE: 'CAFE',
+    ROSA: 'ROSA',
+    MORADO: 'MORADO',
+    VIOLETA: 'MORADO',
   };
-  const tokens = norm.split(' ');
   const found = new Set<string>();
-  for (const t of tokens) {
+  if (/\bAZUL\s+CIELO\b/.test(norm)) {
+    found.add('AZUL_CIELO');
+  }
+  for (const t of norm.split(' ')) {
+    if (t === 'AZUL' && found.has('AZUL_CIELO')) continue;
     if (colorMap[t]) found.add(colorMap[t]);
   }
   return [...found];
@@ -779,6 +789,50 @@ export function compareInvoiceAnalyses(params: {
       const candidateOrders = [...new Set(candidates.map((candidate) => candidate.order.orderNumber))];
       candidateOrders.forEach((order) => invoiceCandidateOrders.add(order));
       if (!chosen) {
+        const diagnosticCandidates = candidates.length === 0
+          ? scope.flatMap((order) =>
+            order.lines.map((line) => {
+              const matchedCriteria: string[] = [];
+              const contradictions: string[] = [];
+              const poColors = extractColors(line.description);
+              const invColors = [...new Set(descriptions.flatMap(extractColors))];
+              let colorDelta = 0;
+              if (poColors.length && invColors.length) {
+                if (invColors.some((c) => poColors.includes(c))) {
+                  matchedCriteria.push(`color (${invColors.join('/')})`);
+                  colorDelta = 3;
+                } else {
+                  contradictions.push(`color (${invColors.join('/')} vs ${poColors.join('/')})`);
+                  colorDelta = -3;
+                }
+              }
+              const poFamilies = extractProductFamilies(line.description);
+              const invFamilies = [...new Set(descriptions.flatMap(extractProductFamilies))];
+              if (poFamilies.length && invFamilies.length) {
+                if (invFamilies.some((f) => poFamilies.includes(f))) matchedCriteria.push(`tipo (${invFamilies.join('/')})`);
+                else contradictions.push(`tipo de producto (${invFamilies.join('/')} vs ${poFamilies.join('/')})`);
+              }
+              if (invoiceLine.unit && line.unit && normalizeUnit(invoiceLine.unit) === normalizeUnit(line.unit)) {
+                matchedCriteria.push(`unidad (${line.unit})`);
+              }
+              if (parseDecimal(invoiceLine.quantity) && decimalAtMost(invoiceLine.quantity, line.availableQuantity)) {
+                matchedCriteria.push(`saldo disponible (${String(line.availableQuantity)})`);
+              }
+              return {
+                orderNumber: order.orderNumber,
+                lineId: line.lineId,
+                itemCode: line.itemCode,
+                description: line.description,
+                matchedCriteria,
+                contradictions,
+                score: matchedCriteria.length - contradictions.length + colorDelta,
+              };
+            }),
+          )
+            .filter((c) => c.matchedCriteria.length > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 3)
+          : [];
         const descriptionCandidates = candidates.filter((candidate) => candidate.kind === 'description_only');
         const lineMatchedCandidates = descriptionCandidates.filter((candidate) => candidate.lineNumberMatch);
         const singleDescriptionCandidate =
@@ -823,7 +877,9 @@ export function compareInvoiceAnalyses(params: {
           }
         }
         const reason = candidates.length === 0
-          ? `No se encontró una partida candidata para "${invoiceLine.code || invoiceLine.description || 'sin código ni descripción'}".`
+          ? diagnosticCandidates.length > 0
+            ? `No se encontró una partida candidata confirmada para "${invoiceLine.code || invoiceLine.description || 'sin código ni descripción'}". Mejor candidato: ${diagnosticCandidates[0].itemCode} (coincide: ${diagnosticCandidates[0].matchedCriteria.join(', ')}${diagnosticCandidates[0].contradictions.length ? `; diferencias: ${diagnosticCandidates[0].contradictions.join(', ')}` : ''}).`
+            : `No se encontró una partida candidata para "${invoiceLine.code || invoiceLine.description || 'sin código ni descripción'}".`
           : codeCandidates.length > 1
             ? 'La partida tiene varias coincidencias posibles.'
             : candidates.some((candidate) => candidate.issues.length > 0)
@@ -835,6 +891,7 @@ export function compareInvoiceAnalyses(params: {
           candidateOrders,
           candidateLineIds: candidates.map((candidate) => candidate.line.lineId),
           evidence: candidates.map((candidate) => candidate.kind),
+          diagnosticCandidates,
           reason,
         });
         differences.push(...candidates.flatMap((candidate) => candidate.issues.map((message) => ({
