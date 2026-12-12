@@ -613,6 +613,62 @@ export class N8nIntegrationService {
   return { orders, lines };
 }
 
+  async notifyIntegrationError(
+    operation: string,
+    error: unknown,
+  ): Promise<void> {
+    try {
+      const status =
+        error instanceof Error &&
+        'getStatus' in error &&
+        typeof error.getStatus === 'function'
+          ? Number(error.getStatus())
+          : 500;
+
+      if (status < 500 && status !== 409) return;
+
+      await this.dataSource.transaction(async (manager) => {
+        await manager.query(
+          `SELECT pg_advisory_xact_lock(
+             hashtext('ganon_integration_errors')
+           )`,
+        );
+
+        await manager.query(
+          `INSERT INTO public.notifications (
+             title,
+             message,
+             notification_type,
+             related_record_id
+           )
+           SELECT
+             'Error de integracion',
+             CONCAT(
+               'Se detecto un error en ', $1::text,
+               '. Codigo: ', $2::text,
+               '. Revisa los registros del backend y n8n.'
+             ),
+             'admin:integration_error',
+             MD5($1::text || ':' || $2::text)::uuid
+           WHERE NOT EXISTS (
+             SELECT 1
+             FROM public.notifications n
+             WHERE n.notification_type = 'admin:integration_error'
+               AND n.related_record_id =
+                   MD5($1::text || ':' || $2::text)::uuid
+               AND n.created_at > NOW() - INTERVAL '24 hours'
+           )`,
+          [operation, String(status)],
+        );
+      });
+    } catch {
+      console.error(
+        'No se pudo registrar el aviso de integracion.',
+        operation,
+      );
+    }
+  }
+
   async syncPurchaseOrder(value: unknown): Promise<RecordData> {
     const input = parsePurchaseOrder(value);
 
@@ -938,6 +994,39 @@ export class N8nIntegrationService {
         `,
         [order.id, computedStatus],
       )) as Array<{ status: string }>;
+
+      const finalStatus = statusRows[0]?.status ?? computedStatus;
+
+      if (!existingOrder &&
+          ['pending', 'partially_received'].includes(finalStatus)) {
+        await manager.query(
+          `INSERT INTO public.notifications (
+             supplier_id,
+             title,
+             message,
+             notification_type,
+             related_record_id
+           )
+           SELECT
+             $1::uuid,
+             'Nueva orden de compra disponible',
+             CONCAT('La orden de compra ', $2::text,
+                    ' esta disponible para consultar en el portal.'),
+             recipients.notification_type,
+             $3::uuid
+           FROM (
+             VALUES ('provider:new_order'), ('buyer:new_order')
+           ) AS recipients(notification_type)
+           WHERE NOT EXISTS (
+             SELECT 1
+             FROM public.notifications n
+             WHERE n.supplier_id = $1::uuid
+               AND n.related_record_id = $3::uuid
+               AND n.notification_type = recipients.notification_type
+           )`,
+          [input.supplierId, input.orderNumber, order.id],
+        );
+      }
 
       return {
         received: true,
@@ -1509,6 +1598,60 @@ export class N8nIntegrationService {
             [supplierRows[0].id, poNumber, netsuiteInternalId, mappedStatus || 'pending', generalStatus || null, currency, expectedDate],
           )) as Array<{ id: string }>;
           poId = insertedPo[0]?.id || '';
+
+          const notificationOrderDate = parseNsDate(
+            first['Fecha'] ?? first.fecha ?? first.orderDate
+          );
+
+          if (
+            poId &&
+            !dryRun &&
+            notificationOrderDate &&
+            ['pending', 'partially_received'].includes(mappedStatus || '')
+          ) {
+            await manager.query(
+              `INSERT INTO public.notifications (
+                 supplier_id,
+                 title,
+                 message,
+                 notification_type,
+                 related_record_id
+               )
+               SELECT
+                 $1::uuid,
+                 'Nueva orden de compra disponible',
+                 CONCAT(
+                   'La orden de compra ',
+                   $2::text,
+                   ' esta disponible para consultar en el portal.'
+                 ),
+                 recipients.notification_type,
+                 $3::uuid
+               FROM (
+                 VALUES
+                   ('provider:new_order'),
+                   ('buyer:new_order')
+               ) AS recipients(notification_type)
+               WHERE $4::text =
+                 TO_CHAR(
+                   NOW() AT TIME ZONE 'America/Mexico_City',
+                   'YYYY-MM-DD'
+                 )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.notifications n
+                 WHERE n.supplier_id = $1::uuid
+                   AND n.related_record_id = $3::uuid
+                   AND n.notification_type = recipients.notification_type
+               )`,
+              [
+                supplierRows[0].id,
+                poNumber,
+                poId,
+                notificationOrderDate,
+              ],
+            );
+          }
           if (!poId) {
             const fallbackPo = (await manager.query(
               `SELECT id::text AS id FROM purchase_orders WHERE UPPER(TRIM(po_number)) = UPPER(TRIM($1)) AND supplier_id = $2::uuid LIMIT 1`,

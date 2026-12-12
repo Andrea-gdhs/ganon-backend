@@ -135,34 +135,57 @@ describe('AppointmentsService', () => {
   });
 
   it('includes commitment-date changes in staff notifications and supports marking them read', async () => {
+    const notificationUser = {
+      id: 'buyer-test',
+      subject: 'buyer-test-subject',
+      name: 'Comprador de prueba',
+      email: 'buyer@example.test',
+      role: 'buyer',
+      supplierId: null,
+      notificationAudience: 'buyer',
+    } as PortalAuthUser;
+
+    const notificationId = '11111111-1111-4111-8111-111111111111';
+
+    dataSource.query.mockReset();
+
     dataSource.query
       .mockResolvedValueOnce([{
-        id: 'notification-id',
-        title: 'Cambio de fecha compromiso',
+        id: notificationId,
         recipient_role: 'buyer',
+        title: 'Cambio de fecha compromiso',
+        notification_source: 'commitment',
+        read_at: null,
       }])
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ id: 'notification-id' }]);
+      .mockResolvedValueOnce([{ id: notificationId }]);
 
-    await expect(service.notifications({ role: 'buyer' } as PortalAuthUser))
-      .resolves.toEqual([expect.objectContaining({ title: 'Cambio de fecha compromiso' })]);
-    expect(dataSource.query).toHaveBeenCalledWith(
-      expect.stringContaining('purchase_order_commitment_date_notifications'),
-      ['buyer'],
-    );
+    try {
+      await expect(service.notifications(notificationUser))
+        .resolves.toEqual([
+          expect.objectContaining({
+            title: 'Cambio de fecha compromiso',
+          }),
+        ]);
 
-    await expect(service.markNotificationRead(
-      { role: 'buyer' } as PortalAuthUser,
-      'b876aa54-673c-45ab-8c63-c06c267120d6',
-    )).resolves.toEqual({ read: true });
-    expect(dataSource.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringContaining('UPDATE purchase_order_commitment_date_notifications'),
-      ['b876aa54-673c-45ab-8c63-c06c267120d6', 'buyer'],
-    );
+      expect(dataSource.query).toHaveBeenCalledWith(
+        expect.stringContaining('purchase_order_commitment_date_notifications'),
+        ['buyer', null, 'buyer-test-subject', true],
+      );
+
+      await expect(
+        service.markNotificationRead(notificationUser, notificationId),
+      ).resolves.toEqual({ read: true });
+
+      expect(dataSource.query).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO portal_notification_user_reads'),
+        ['buyer', null, 'buyer-test-subject', true, notificationId],
+      );
+    } finally {
+      dataSource.query.mockReset();
+    }
   });
 
-  it('explains when appointment-history migrations are missing', async () => {
+it('explains when appointment-history migrations are missing', async () => {
     dataSource.query.mockRejectedValue({
       driverError: { code: '42P01' },
     });
@@ -450,9 +473,14 @@ describe('AppointmentsService', () => {
       expect.stringContaining('SET appointment_date = $2::date'),
       [bookingId, '2030-10-16', '11:00'],
     );
-    expect(manager.query.mock.calls.filter(([query]) =>
-      String(query).includes('INSERT INTO portal_appointment_notifications'),
-    )).toHaveLength(3);
+    expect(
+      manager.query.mock.calls
+        .filter(([query]) =>
+          String(query).includes('INSERT INTO portal_appointment_notifications'),
+        )
+        .map(([, params]) => params[2])
+        .sort(),
+    ).toEqual(['admin', 'buyer', 'cedis', 'provider']);
   });
 
   it('rejects a reschedule when the requested slot is occupied', async () => {
@@ -484,10 +512,15 @@ describe('AppointmentsService', () => {
         time: '11:00',
       }),
     ).rejects.toThrow('Ese horario ya está ocupado.');
-    expect(manager.query).toHaveBeenCalledTimes(9);
-    expect(manager.query.mock.calls.filter(([query]) =>
-      String(query).includes('INSERT INTO portal_appointment_notifications'),
-    )).toHaveLength(3);
+    expect(manager.query).toHaveBeenCalledTimes(10);
+    expect(
+      manager.query.mock.calls
+        .filter(([query]) =>
+          String(query).includes('INSERT INTO portal_appointment_notifications'),
+        )
+        .map(([, params]) => params[2])
+        .sort(),
+    ).toEqual(['admin', 'buyer', 'cedis', 'provider']);
     const activityInsert = manager.query.mock.calls.find(([query]) =>
       String(query).includes('INSERT INTO portal_appointment_activity'),
     );
@@ -1151,5 +1184,443 @@ describe('Aceptacion excepcional de equivalencias', () => {
           previousFlag;
       }
     }
+  });
+});
+
+// GANON COMMERCIAL SERVICE TESTS
+
+describe('Commercial confirmation authorization', () => {
+  const supplierId = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+  const bookingId = 'b876aa54-673c-45ab-8c63-c06c267120d6';
+  const hash = 'a'.repeat(64);
+
+  const user = {
+    id: 'provider-test',
+    subject: 'provider-test-subject',
+    name: 'Proveedor de prueba',
+    role: 'provider',
+    supplierId,
+  } as PortalAuthUser;
+
+  const dataSource = {
+    query: jest.fn(),
+    transaction: jest.fn(),
+  };
+
+  let service: AppointmentsService;
+  let previousEnabled: string | undefined;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    previousEnabled =
+      process.env.GANON_PRICE_TOLERANCE_ENABLED;
+
+    process.env.GANON_PRICE_TOLERANCE_ENABLED = 'true';
+
+    service = new AppointmentsService(
+      dataSource as unknown as DataSource,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+
+    if (previousEnabled === undefined) {
+      delete process.env.GANON_PRICE_TOLERANCE_ENABLED;
+    } else {
+      process.env.GANON_PRICE_TOLERANCE_ENABLED =
+        previousEnabled;
+    }
+  });
+
+  it('rejects confirmation when tolerance is disabled', async () => {
+    process.env.GANON_PRICE_TOLERANCE_ENABLED = 'false';
+
+    const retry = jest.spyOn(service, 'retryValidation');
+
+    await expect(
+      service.confirmPriceTolerance(user, bookingId, {
+        analysisHash: hash,
+      }),
+    ).rejects.toThrow();
+
+    expect(retry).not.toHaveBeenCalled();
+    expect(dataSource.query).not.toHaveBeenCalled();
+  });
+
+  it.each(['buyer', 'admin', 'cedis'])(
+    'rejects commercial confirmation from role %s',
+    async (role) => {
+      const retry = jest.spyOn(service, 'retryValidation');
+
+      await expect(
+        service.confirmPriceTolerance(
+          { ...user, role } as PortalAuthUser,
+          bookingId,
+          { analysisHash: hash },
+        ),
+      ).rejects.toThrow();
+
+      expect(retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects missing analysis hash', async () => {
+    const retry = jest.spyOn(service, 'retryValidation');
+
+    await expect(
+      service.confirmPriceTolerance(user, bookingId, {}),
+    ).rejects.toThrow();
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid analysis hash', async () => {
+    const retry = jest.spyOn(service, 'retryValidation');
+
+    await expect(
+      service.confirmPriceTolerance(user, bookingId, {
+        analysisHash: 'invalid-hash',
+      }),
+    ).rejects.toThrow();
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid booking identifiers', async () => {
+    const retry = jest.spyOn(service, 'retryValidation');
+
+    await expect(
+      service.confirmPriceTolerance(user, 'invalid-id', {
+        analysisHash: hash,
+      }),
+    ).rejects.toThrow();
+
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('forwards valid acceptance for server revalidation', async () => {
+    const retry = jest
+      .spyOn(service, 'retryValidation')
+      .mockResolvedValue({
+        status: 'pending_document_review',
+      } as Awaited<ReturnType<AppointmentsService['retryValidation']>>);
+
+    await service.confirmPriceTolerance(
+      user,
+      bookingId,
+      { analysisHash: hash },
+    );
+
+    expect(retry).toHaveBeenCalledWith(
+      user,
+      bookingId,
+      true,
+      hash,
+    );
+  });
+});
+
+// GANON COMMERCIAL FINAL TESTS
+
+describe('Commercial confirmation lifecycle', () => {
+  const supplierId = 'f628b198-e7b2-46c1-b075-275e777ecf12';
+  const bookingId = 'b876aa54-673c-45ab-8c63-c06c267120d6';
+  const attemptId = '11111111-1111-4111-8111-111111111111';
+  const uuid = '22222222-2222-4222-8222-222222222222';
+
+  const actor = {
+    id: 'provider-test',
+    subject: 'provider-test-subject',
+    name: 'Proveedor de prueba',
+    role: 'provider',
+    supplierId,
+  } as PortalAuthUser;
+
+  const config = {
+    GANON_PRICE_TOLERANCE_ENABLED: 'true',
+    GANON_PRICE_TOLERANCE_PCT: '0.5',
+    GANON_PRICE_TOLERANCE_MAX_AMOUNT: '100',
+    GANON_PRICE_TOLERANCE_CURRENCY: 'MXN',
+  };
+
+  let previous: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    previous = {};
+
+    for (const [key, value] of Object.entries(config)) {
+      previous[key] = process.env[key];
+      process.env[key] = value;
+    }
+  });
+
+  afterEach(() => {
+    for (const key of Object.keys(config)) {
+      if (previous[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous[key];
+      }
+    }
+
+    jest.restoreAllMocks();
+  });
+
+  async function execute(options: {
+    price?: number;
+    hash?: string;
+    current?: boolean;
+    available?: string;
+    currency?: string;
+  } = {}) {
+    const price = options.price ?? 9.98;
+    const amount = Number((price * 10).toFixed(2));
+    const tax = Number((amount * 0.16).toFixed(2));
+    const currency = options.currency ?? 'MXN';
+
+    const original = makeDocumentAnalysis('10');
+
+    const analysis = {
+      ...original,
+      analyses: original.analyses.map(invoice => ({
+        ...invoice,
+        uuid,
+        currency,
+        subtotal: amount.toFixed(2),
+        total: (amount + tax).toFixed(2),
+        orderNumbers: ['OC-100'],
+        lines: invoice.lines.map(line => ({
+          ...line,
+          invoiceUuid: uuid,
+          unitPrice: price.toFixed(2),
+          amount: amount.toFixed(2),
+          taxRate: 0.16,
+          taxAmount: tax.toFixed(2),
+        })),
+      })),
+    };
+
+    const manager = createValidationManager({
+      quantityOrdered: options.available ?? '100',
+    });
+
+    const originalQuery = manager.query.getMockImplementation();
+
+    manager.query.mockImplementation(
+      (query: unknown, ...args: unknown[]) => {
+        const sql = String(query);
+
+        if (sql.includes('AS is_current')) {
+          return [{ is_current: options.current !== false }];
+        }
+
+        if (sql.includes('FROM purchase_orders po')) {
+          const rows = originalQuery?.(query, ...args) as
+            Array<Record<string, unknown>>;
+
+          return rows.map(row => ({
+            ...row,
+            po_currency: 'MXN',
+            price_includes_tax: false,
+            tax_rate: 0.16,
+            fiscal_verified_at: '2026-12-09T12:00:00Z',
+            fiscal_evidence: {
+              source: 'TEST',
+              unitPrice: 10,
+              taxRate: 0.16,
+            },
+          }));
+        }
+
+        return originalQuery?.(query, ...args);
+      },
+    );
+
+    const dataSource = {
+      query: jest.fn().mockResolvedValue([]),
+      transaction: jest.fn().mockImplementation(
+        async (operation: any) =>
+          operation(manager as unknown as EntityManager),
+      ),
+    };
+
+    const mockN8n = {
+      validateDocuments: jest.fn().mockResolvedValue(analysis),
+    };
+
+    const service = new AppointmentsService(
+      dataSource as unknown as DataSource,
+      { get: () => 'storage/appointments' } as unknown as ConfigService,
+      mockN8n as any,
+    );
+
+    const xml = Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<cfdi:Comprobante ' +
+      'xmlns:cfdi="http://www.sat.gob.mx/cfd/4" ' +
+      'xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" ' +
+      'Version="4.0" Moneda="' + currency + '">' +
+      '<cfdi:Complemento>' +
+      '<tfd:TimbreFiscalDigital UUID="' + uuid + '"/>' +
+      '</cfdi:Complemento>' +
+      '</cfdi:Comprobante>'
+    );
+
+    const result = await (service as any).executeDocumentValidation({
+      bookingId,
+      validationAttemptId: attemptId,
+      supplierId,
+      booking: {
+        id: bookingId,
+        order_numbers: ['OC-100'],
+        date: '2030-10-15',
+        time: '10:00',
+      },
+      documents: [],
+      n8nFiles: [{
+        fileName: 'f1.xml',
+        buffer: xml,
+      }],
+      notes: '',
+      invoiceType: 'Factura de entrega',
+      actor,
+      commercialAcceptanceHash: options.hash,
+    });
+
+    const calls = manager.query.mock.calls;
+
+    const receipts = calls.filter(([query]) =>
+      String(query).includes(
+        'INSERT INTO portal_appointment_receipts'
+      )
+    );
+
+    const payloads: any[] = [];
+
+    for (const [query, values] of calls) {
+      if (!String(query).includes(
+        'UPDATE portal_appointment_bookings'
+      )) continue;
+
+      if (!Array.isArray(values)) continue;
+
+      for (const value of values) {
+        if (typeof value !== 'string') continue;
+
+        try {
+          const parsed = JSON.parse(value);
+
+          if (parsed?.comparison?.commercialReview) {
+            payloads.push(parsed);
+          }
+        } catch {
+          // Ignore non-JSON parameters.
+        }
+      }
+    }
+
+    const payload = payloads[payloads.length - 1];
+    const commercial = payload?.comparison?.commercialReview;
+
+    return { result, receipts, commercial, payload };
+  }
+
+  it('offers commercial acceptance without creating a receipt', async () => {
+    const test = await execute();
+
+    expect(test.result.status).toBe('pending_document_review');
+
+    expect(test.commercial).toMatchObject({
+      candidate: true,
+      canConfirm: true,
+      accepted: false,
+    });
+
+    expect(test.receipts).toHaveLength(0);
+  });
+
+  it('confirms accepted differences and creates a prereceipt', async () => {
+    const first = await execute();
+
+    expect(first.commercial?.canConfirm).toBe(true);
+
+    const accepted = await execute({
+      hash: first.commercial.analysisHash,
+    });
+
+    expect(accepted.result.status).toBe('confirmed');
+
+    expect(accepted.commercial).toMatchObject({
+      accepted: true,
+      canConfirm: false,
+      acceptedBy: actor.subject,
+      acceptedAnalysisHash: first.commercial.analysisHash,
+    });
+
+    expect(accepted.receipts).toHaveLength(1);
+
+    expect(accepted.payload.documentedLinesByOrder)
+      .toHaveProperty('OC-100');
+  });
+
+  it('rejects acceptance when the price has changed', async () => {
+    const first = await execute();
+
+    const changed = await execute({
+      hash: first.commercial.analysisHash,
+      price: 9.97,
+    });
+
+    expect(changed.result.status)
+      .toBe('pending_document_review');
+
+    expect(changed.commercial.accepted).toBe(false);
+    expect(changed.receipts).toHaveLength(0);
+  });
+
+  it('rejects acceptance for an expired appointment', async () => {
+    const first = await execute();
+
+    const expired = await execute({
+      hash: first.commercial.analysisHash,
+      current: false,
+    });
+
+    expect(expired.result.status)
+      .toBe('pending_document_review');
+
+    expect(expired.commercial.canConfirm).toBe(false);
+    expect(expired.receipts).toHaveLength(0);
+  });
+
+  it('rejects acceptance when available quantity is reduced', async () => {
+    const first = await execute();
+
+    const changed = await execute({
+      hash: first.commercial.analysisHash,
+      available: '5',
+    });
+
+    expect(changed.result.status)
+      .not.toBe('confirmed');
+
+    expect(changed.receipts).toHaveLength(0);
+  });
+
+  it('rejects acceptance when the XML currency changes', async () => {
+    const first = await execute();
+
+    const changed = await execute({
+      hash: first.commercial.analysisHash,
+      currency: 'USD',
+    });
+
+    expect(changed.result.status)
+      .not.toBe('confirmed');
+
+    expect(changed.receipts).toHaveLength(0);
   });
 });

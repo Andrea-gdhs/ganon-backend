@@ -35,21 +35,53 @@ async consultarOrden(@Param('orderNumber') orderNumber: string) {
 
   @Post('purchase-orders/sync')
   async syncPurchaseOrder(@Body() body: unknown) {
-    return this.n8nIntegrationService.syncPurchaseOrder(body);
+    try {
+      return await this.n8nIntegrationService.syncPurchaseOrder(body);
+    } catch (error) {
+      await this.n8nIntegrationService.notifyIntegrationError(
+        'Sincronizacion Suitelet 9541',
+        error,
+      );
+      throw error;
+    }
   }
 
   @Post('purchase-orders/sync-complete')
   async syncCompletePurchaseOrders(@Body() body: unknown) {
-    return this.n8nIntegrationService.syncCompletePurchaseOrders(body);
+    try {
+      return await this.n8nIntegrationService.syncCompletePurchaseOrders(body);
+    } catch (error) {
+      await this.n8nIntegrationService.notifyIntegrationError(
+        'Sincronizacion Suitelet 9693',
+        error,
+      );
+      throw error;
+    }
   }
 
   @Post('purchase-orders/update-status')
   async updatePurchaseOrderStatuses(@Body() body: unknown) {
-    return this.n8nIntegrationService.updatePurchaseOrderStatuses(body);
+    try {
+      return await this.n8nIntegrationService.updatePurchaseOrderStatuses(body);
+    } catch (error) {
+      await this.n8nIntegrationService.notifyIntegrationError(
+        'Actualizacion de estados de OC',
+        error,
+      );
+      throw error;
+    }
   }
 
   @Post('purchase-orders/compare-context')
   async getPurchaseOrdersCompareContext(@Body() body: unknown) {
-    return this.n8nIntegrationService.getPurchaseOrdersCompareContext(body);
+    try {
+      return await this.n8nIntegrationService.getPurchaseOrdersCompareContext(body);
+    } catch (error) {
+      await this.n8nIntegrationService.notifyIntegrationError(
+        'Comparacion documental n8n',
+        error,
+      );
+      throw error;
+    }
   }
 }

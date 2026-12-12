@@ -6,6 +6,7 @@ export interface PortalAuthUser {
   name: string;
   email: string;
   role: EvaluationRole;
+  notificationAudience?: 'buyer' | 'auxiliar';
   supplierId: string | null;
 }
 

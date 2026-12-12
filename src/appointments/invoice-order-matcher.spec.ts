@@ -1268,6 +1268,7 @@ describe('compareInvoiceAnalyses', () => {
               unit: 'Metro',
               unitPrice: 1.3108,
               priceIncludesTax: true,
+              taxRate: 0.16,
               quantityOrdered: 5000,
               physicalDelivered: 0,
               committedQuantity: 0,
@@ -1298,7 +1299,9 @@ describe('compareInvoiceAnalyses', () => {
               quantity: 3400,
               unit: 'Metro',
               unitPrice: 1.13,
-              amount: 3842.0,
+              amount: 3842,
+              taxRate: 0.16,
+              taxAmount: 614.72,
               invoiceUuid: 'UUID-FA144583',
               invoiceNumber: 'FA144583',
               fileName: 'FA144583.xml',
@@ -1328,6 +1331,7 @@ describe('compareInvoiceAnalyses', () => {
               unit: 'Metro',
               unitPrice: 1.3108,
               priceIncludesTax: true,
+              taxRate: 0.16,
               quantityOrdered: 3400,
               physicalDelivered: 3400,
               committedQuantity: 0,
@@ -1358,7 +1362,9 @@ describe('compareInvoiceAnalyses', () => {
               quantity: 3400,
               unit: 'Metro',
               unitPrice: 1.13,
-              amount: 3842.0,
+              amount: 3842,
+              taxRate: 0.16,
+              taxAmount: 614.72,
               invoiceUuid: 'UUID-FA144581',
               invoiceNumber: 'FA144581',
               fileName: 'FA144581.xml',
@@ -1388,6 +1394,7 @@ describe('compareInvoiceAnalyses', () => {
               unit: 'Metro',
               unitPrice: 1.3108,
               priceIncludesTax: true,
+              taxRate: 0.16,
               quantityOrdered: 12000,
               physicalDelivered: 3400,
               committedQuantity: 0,
@@ -1418,6 +1425,8 @@ describe('compareInvoiceAnalyses', () => {
               unit: 'MT',
               unitPrice: 1.13,
               amount: 3842,
+              taxRate: 0.16,
+              taxAmount: 614.72,
               invoiceUuid: 'UUID-FA144583-NEW',
               invoiceNumber: 'FA144583',
               fileName: 'FA144583.xml',
@@ -1449,5 +1458,428 @@ describe('compareInvoiceAnalyses', () => {
     });
     expect(approved.status).toBe('validated');
     expect(approved.confirmedOrders).toEqual(['OCGDH34612']);
+  });
+});
+
+
+describe('dynamic fiscal comparison scenarios', () => {
+
+  it.each([
+    [1.13, 1.3108, 0.16, 3400, true, 'validated'],
+    [250, 290, 0.16, 10, true, 'validated'],
+    [0.45, 0.522, 0.16, 15000, true, 'validated'],
+    [1500, 1740, 0.16, 50, true, 'validated'],
+    [85, 91.8, 0.08, 100, true, 'validated'],
+    [320, 320, 0, 25, true, 'validated'],
+    [100, 139.2, 0.16, 100, true, 'review_required'],
+    [100, 116, 0.16, 100, undefined, 'review_required'],
+    [100, 100, 0.16, 100, false, 'validated'],
+    [100, 116, 0.16, 100, false, 'review_required'],
+  ])(
+    'compares XML %s with PO %s, tax %s, quantity %s, basis %s',
+    (xmlPrice, poPrice, taxRate, quantity, includesTax, expectedStatus) => {
+
+      const amount = Number((xmlPrice * quantity).toFixed(6));
+      const taxAmount = Number((amount * taxRate).toFixed(6));
+
+      const result = compareInvoiceAnalyses({
+        expectedSupplierRfc: 'AAA010101AAA',
+
+        reservedOrders: [
+          {
+            orderNumber: 'OC-FISCAL-TEST',
+            lines: [
+              {
+                orderNumber: 'OC-FISCAL-TEST',
+                lineId: 'fiscal-line-1',
+                itemCode: 'ART-FISCAL',
+                description: 'ARTICULO DE PRUEBA',
+                unit: 'Metro',
+                unitPrice: poPrice,
+                priceIncludesTax: includesTax,
+                taxRate: includesTax === true ? taxRate : undefined,
+                quantityOrdered: quantity * 2,
+                physicalDelivered: 0,
+                committedQuantity: 0,
+                availableQuantity: quantity * 2,
+              },
+            ],
+          },
+        ],
+
+        equivalences: [],
+
+        invoices: [
+          {
+            uuid: 'UUID-FISCAL-TEST',
+            number: 'FACTURA-FISCAL-TEST',
+            supplierRfc: 'AAA010101AAA',
+            receiverRfc: 'GAN010101GAN',
+            orderNumbers: ['OC-FISCAL-TEST'],
+            subtotal: amount,
+            total: Number((amount + taxAmount).toFixed(6)),
+
+            lines: [
+              {
+                orderNumber: 'OC-FISCAL-TEST',
+                code: 'ART-FISCAL',
+                xmlCode: 'ART-FISCAL',
+                pdfCode: 'ART-FISCAL',
+                description: 'ARTICULO DE PRUEBA',
+                quantity,
+                unit: 'Metro',
+                unitPrice: xmlPrice,
+                amount,
+                taxRate,
+                taxAmount,
+                invoiceUuid: 'UUID-FISCAL-TEST',
+                invoiceNumber: 'FACTURA-FISCAL-TEST',
+                fileName: 'fiscal-test.xml',
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(result.status).toBe(expectedStatus);
+
+      if (expectedStatus === 'validated') {
+        expect(result.confirmedOrders).toEqual(['OC-FISCAL-TEST']);
+      } else {
+        expect(result.confirmedOrders).toEqual([]);
+      }
+    },
+  );
+
+});
+
+describe('Suitelet 2 fiscal integration', () => {
+
+  it('generates fiscal diagnostic for Suitelet 2 FA144583', () => {
+
+    const result = compareInvoiceAnalyses({
+      expectedSupplierRfc: 'FLE001113KC9',
+
+      reservedOrders: [
+        {
+          orderNumber: 'OCGDH34612',
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              lineId: 'test-cjr1012',
+              lineNumber: 3,
+              itemCode: 'CJR1012',
+              description: 'Cinta plana para jareta azul cielo 10 mm',
+              unit: 'Metro',
+              unitPrice: 1.3108,
+              syncSource: 'suitelet_2',
+              quantityOrdered: 12000,
+              physicalDelivered: 3400,
+              committedQuantity: 0,
+              availableQuantity: 8600,
+            },
+          ],
+        },
+      ],
+
+      equivalences: [
+        {
+          supplierItemCode: 'F56813010914AX',
+          ganonItemCode: 'CJR1012',
+          status: 'approved',
+        },
+      ],
+
+      invoices: [
+        {
+          uuid: 'TEST-FA144583',
+          number: 'FA144583',
+          supplierRfc: 'FLE001113KC9',
+          receiverRfc: 'GDH160302AV3',
+          orderNumbers: ['OCGDH34612'],
+          subtotal: 3842,
+          total: 4456.72,
+
+          lines: [
+            {
+              orderNumber: 'OCGDH34612',
+              code: 'F56813010914AX',
+              xmlCode: 'F56813010914AX',
+              pdfCode: '6813.010-914A-X',
+              description: 'CORDON TRNZ BRD38CEIL64 CIELO',
+              quantity: 3400,
+              unit: 'MT',
+              unitPrice: 1.13,
+              amount: 3842,
+              taxRate: 0.16,
+              taxAmount: 614.72,
+              invoiceUuid: 'TEST-FA144583',
+              invoiceNumber: 'FA144583',
+              fileName: 'FA144583.xml',
+            },
+          ],
+        },
+      ],
+    });
+
+    const invoice = result.invoices[0] as any;
+    const line = invoice.matchedLines[0];
+    const fiscal = line?.fiscalDiagnostic;
+
+    console.log(
+      'DIAGNOSTICO FISCAL:',
+      JSON.stringify(fiscal, null, 2)
+    );
+
+    expect(fiscal).toBeDefined();
+
+    expect(fiscal).toEqual(expect.objectContaining({
+      status: 'POSIBLE_COINCIDENCIA_FISCAL',
+      originalPoPrice: 1.3108,
+      originalInvoicePrice: 1.13,
+      taxRate: 0.16,
+      taxAmount: 614.72,
+      normalizedPoPrice: 1.13,
+      normalizedDifference: 0,
+      syncSource: 'suitelet_2',
+      fiscalBasis: 'unknown',
+      verifiedFiscalBasis: false,
+    }));
+
+    expect(result.status).toBe('review_required');
+    expect(result.confirmedOrders).toEqual([]);
+
+  });
+
+});
+
+// GANON COMMERCIAL TOLERANCE TESTS
+
+describe('Commercial price tolerance', () => {
+  const keys = [
+    'GANON_PRICE_TOLERANCE_ENABLED',
+    'GANON_PRICE_TOLERANCE_PCT',
+    'GANON_PRICE_TOLERANCE_MAX_AMOUNT',
+    'GANON_PRICE_TOLERANCE_CURRENCY',
+  ];
+
+  let previous: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    previous = Object.fromEntries(
+      keys.map(key => [key, process.env[key]])
+    );
+
+    process.env.GANON_PRICE_TOLERANCE_ENABLED = 'true';
+    process.env.GANON_PRICE_TOLERANCE_PCT = '0.5';
+    process.env.GANON_PRICE_TOLERANCE_MAX_AMOUNT = '100';
+    process.env.GANON_PRICE_TOLERANCE_CURRENCY = 'MXN';
+  });
+
+  afterEach(() => {
+    for (const key of keys) {
+      if (previous[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous[key];
+      }
+    }
+  });
+
+  function scenario(
+    price: number,
+    quantity = 100,
+    invoiceCurrency: string | null = 'MXN',
+    poCurrency: string | null = 'MXN',
+    available = 1000,
+    duplicate = false,
+    fiscalVerified = true,
+  ) {
+    const amount = Number((price * quantity).toFixed(2));
+    const tax = Number((amount * 0.16).toFixed(2));
+
+    const po = order('GDH34319', {
+      currency: poCurrency,
+      unitPrice: '100.00',
+      priceIncludesTax: false,
+      taxRate: fiscalVerified ? 0.16 : undefined,
+      quantityOrdered: '1000',
+      availableQuantity: String(available),
+    });
+
+    const data = invoice({
+      currency: invoiceCurrency,
+      orderNumbers: ['GDH34319'],
+      subtotal: amount.toFixed(2),
+      total: (amount + tax).toFixed(2),
+    });
+
+    data.lines = [{
+      ...data.lines[0],
+      orderNumber: 'GDH34319',
+      quantity: String(quantity),
+      unitPrice: price.toFixed(2),
+      amount: amount.toFixed(2),
+      taxRate: 0.16,
+      taxAmount: tax.toFixed(2),
+    }];
+
+    return compare({
+      orders: [po],
+      invoices: [data],
+      duplicates: duplicate ? ['UUID:UUID-1'] : [],
+    });
+  }
+
+  it('confirms automatically when prices are equal', () => {
+    const result = scenario(100);
+
+    expect(result.status).toBe('validated');
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+      canConfirm: false,
+    });
+  });
+
+  it('identifies a difference below the tolerance', () => {
+    const result = scenario(99.75);
+
+    expect(result.status).toBe('review_required');
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: true,
+      affectedLines: 1,
+      accumulatedDifference: 25,
+      canConfirm: false,
+    });
+  });
+
+  it('allows exactly 0.5 percent and 100 MXN as a candidate', () => {
+    const result = scenario(99.50, 200);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: true,
+      accumulatedDifference: 100,
+    });
+  });
+
+  it('rejects differences above 0.5 percent', () => {
+    const result = scenario(99.40, 10);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects accumulated differences above 100 MXN', () => {
+    const result = scenario(99.50, 202);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects different currencies', () => {
+    const result = scenario(99.75, 100, 'USD', 'MXN');
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects an unknown invoice currency', () => {
+    const result = scenario(99.75, 100, null, 'MXN');
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects an unknown purchase order currency', () => {
+    const result = scenario(99.75, 100, 'MXN', null);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects insufficient available quantity', () => {
+    const result = scenario(99.75, 100, 'MXN', 'MXN', 50);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('rejects duplicate invoices', () => {
+    const result = scenario(
+      99.75, 100, 'MXN', 'MXN', 1000, true
+    );
+
+    expect(result.status).toBe('blocked');
+    expect(result.confirmedOrders).toEqual([]);
+  });
+
+  it('rejects unverified fiscal information', () => {
+    const result = scenario(
+      99.75, 100, 'MXN', 'MXN', 1000, false, false
+    );
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: false,
+    });
+  });
+
+  it('preserves the analysis hash for identical evidence', () => {
+    const first = scenario(99.75);
+    const second = scenario(99.75);
+
+    expect(first.commercialReview).toMatchObject({
+      analysisHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+
+    expect(first.commercialReview).toEqual(second.commercialReview);
+  });
+
+  it('changes the analysis hash when the price changes', () => {
+    const first = scenario(99.75);
+    const second = scenario(99.80);
+
+    const a = first.commercialReview as Record<string, unknown>;
+    const b = second.commercialReview as Record<string, unknown>;
+
+    expect(a.analysisHash).not.toBe(b.analysisHash);
+  });
+
+  it('preserves documented lines for eligible differences', () => {
+    const result = scenario(99.75);
+
+    expect(result.commercialReview).toMatchObject({
+      candidate: true,
+      eligibleOrders: ['GDH34319'],
+      eligibleDocumentedLines: {
+        GDH34319: expect.arrayContaining([
+          expect.objectContaining({
+            lineId: 'line-1',
+          }),
+        ]),
+      },
+    });
+
+    expect(result.confirmedOrders).toEqual([]);
+  });
+
+  it('does not authorize confirmation in the matcher', () => {
+    process.env.GANON_PRICE_TOLERANCE_ENABLED = 'false';
+
+    const result = scenario(99.75);
+
+    expect(result.status).toBe('review_required');
+
+    expect(result.commercialReview).toMatchObject({
+      toleranceEnabled: false,
+      canConfirm: false,
+    });
   });
 });

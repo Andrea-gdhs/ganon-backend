@@ -1,3 +1,4 @@
+import { readCfdiCurrency } from './cfdi-currency-reader';
 import {
   BadRequestException,
   ConflictException,
@@ -258,38 +259,255 @@ export class AppointmentsService {
     }
   }
 
-  async notifications(user: PortalAuthUser): Promise<Record<string, unknown>[]> {
-    if (!['admin', 'buyer', 'cedis'].includes(user.role)) {
-      throw new ForbiddenException('No tienes permiso para consultar estas notificaciones.');
+  private notificationAccess(user: PortalAuthUser) {
+    if (!['admin', 'buyer', 'cedis', 'provider'].includes(user.role)) {
+      throw new ForbiddenException('No tienes permiso para consultar notificaciones.');
     }
+
+    if (!user.subject) {
+      throw new ForbiddenException('Usuario no identificado.');
+    }
+
+    const supplierId = user.role === 'provider'
+      ? this.requireProvider(user)
+      : null;
+
+    if (user.role === 'provider' && !supplierId) {
+      throw new ForbiddenException('Proveedor no identificado.');
+    }
+
+    return {
+      recipient: user.role,
+      supplierId,
+      subject: user.subject,
+      isBuyer: user.role === 'buyer',
+    };
+  }
+
+  private notificationQuery(): string {
+    return `
+      SELECT n.id::text AS id,
+             n.activity_id::text AS activity_id,
+             n.recipient_role,
+             n.title,
+             n.message,
+             r.read_at,
+             n.created_at,
+             a.supplier_id::text AS supplier_id,
+             s.name AS supplier_name,
+             b.order_numbers,
+             'appointment'::text AS notification_source
+      FROM portal_appointment_notifications n
+      JOIN portal_appointment_activity a ON a.id = n.activity_id
+      JOIN suppliers s ON s.id = a.supplier_id
+      JOIN portal_appointment_bookings b ON b.id = a.booking_id
+      LEFT JOIN portal_notification_user_reads r
+        ON r.notification_id = n.id
+       AND r.notification_source = 'appointment'
+       AND r.keycloak_user_id = $3
+      WHERE (n.recipient_role = $1 OR ($4::boolean AND n.recipient_role = 'auxiliar'))
+        AND ($2::uuid IS NULL OR a.supplier_id = $2::uuid)
+        
+
+      UNION ALL
+
+      SELECT n.id::text AS id,
+             NULL::text AS activity_id,
+             n.recipient_role,
+             n.title,
+             n.message,
+             r.read_at,
+             n.created_at,
+             n.supplier_id::text AS supplier_id,
+             s.name AS supplier_name,
+             ARRAY[n.po_number]::text[] AS order_numbers,
+             'commitment'::text AS notification_source
+      FROM purchase_order_commitment_date_notifications n
+      JOIN suppliers s ON s.id = n.supplier_id
+      LEFT JOIN portal_notification_user_reads r
+        ON r.notification_id = n.id
+       AND r.notification_source = 'commitment'
+       AND r.keycloak_user_id = $3
+      WHERE (n.recipient_role = $1 OR ($4::boolean AND n.recipient_role = 'auxiliar'))
+        AND ($2::uuid IS NULL OR n.supplier_id = $2::uuid)
+        
+    
+      UNION ALL
+
+      SELECT n.id::text AS id,
+             NULL::text AS activity_id,
+             split_part(n.notification_type, ':', 1) AS recipient_role,
+             n.title,
+             n.message,
+             r.read_at,
+             n.created_at,
+             n.supplier_id::text AS supplier_id,
+             s.name AS supplier_name,
+             CASE
+               WHEN po.po_number IS NOT NULL
+               THEN ARRAY[po.po_number]::text[]
+               ELSE ARRAY[]::text[]
+             END AS order_numbers,
+             'general'::text AS notification_source
+      FROM public.notifications n
+      LEFT JOIN suppliers s ON s.id = n.supplier_id
+      LEFT JOIN purchase_orders po
+        ON po.id = n.related_record_id
+       AND po.supplier_id = n.supplier_id
+       AND split_part(n.notification_type, ':', 2) IN ('new_order', 'overdue', 'due_today', 'due_soon')
+      LEFT JOIN portal_notification_user_reads r
+        ON r.notification_id = n.id
+       AND r.notification_source = 'general'
+       AND r.keycloak_user_id = $3
+      WHERE n.recipient_user_id IS NULL
+        AND (
+          n.notification_type IN (
+            'provider:new_order',
+            'buyer:new_order',
+            'provider:evaluation_available',
+            'provider:evaluation_resent',
+            'provider:commitments_accepted',
+            'buyer:commitments_accepted',
+            'provider:evaluation_review_requested',
+            'buyer:evaluation_review_requested',
+            'provider:commitments_pending',
+            'buyer:commitments_pending',
+            'provider:invoice_review',
+            'provider:invoice_received',
+            'provider:invoice_processing',
+            'provider:invoice_validation_error',
+            'provider:invoice_validated',
+            'cedis:invoice_validated',
+            'provider:prereceipt_available',
+            'cedis:prereceipt_available',
+            'provider:receipt_released',
+            'buyer:receipt_released',
+            'cedis:receipt_released',
+            'admin:integration_error'
+          )
+          OR n.notification_type ~ '^(provider|buyer):(overdue|due_today|due_soon):[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        )
+        AND split_part(n.notification_type, ':', 1) = $1
+        AND ($2::uuid IS NULL OR n.supplier_id = $2::uuid)
+
+`;
+  }
+
+  private async generateOrderDueNotifications(
+    user: PortalAuthUser,
+  ): Promise<void> {
+    if (!['provider', 'buyer'].includes(user.role)) return;
+
+    const supplierId = user.role === 'provider'
+      ? this.requireProvider(user)
+      : null;
+
+    if (user.role === 'provider' && !supplierId) {
+      throw new ForbiddenException('Proveedor no identificado.');
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(
+           hashtext('ganon_order_due_notifications')
+         )`,
+      );
+
+      await manager.query(
+        `WITH candidates AS (
+           SELECT
+             po.id,
+             po.supplier_id,
+             po.po_number,
+             po.expected_delivery_date::date AS due_date,
+             po.expected_delivery_date::date -
+             (NOW() AT TIME ZONE 'America/Mexico_City')::date AS days
+           FROM purchase_orders po
+           JOIN suppliers s ON s.id = po.supplier_id
+           WHERE po.status IN ('pending', 'partially_received')
+             AND s.active = TRUE
+             AND po.expected_delivery_date IS NOT NULL
+             AND ($1::uuid IS NULL OR po.supplier_id = $1::uuid)
+             AND NOT EXISTS (
+               SELECT 1
+               FROM portal_appointment_bookings b
+               WHERE b.supplier_id = po.supplier_id
+                 AND po.po_number = ANY(b.order_numbers)
+                 AND b.status IN (
+                   'confirmed',
+                   'pending_document_validation',
+                   'pending_document_review',
+                   'validation_error'
+                 )
+             )
+         ),
+         events AS (
+           SELECT *,
+             CASE
+               WHEN days < 0 THEN 'overdue'
+               WHEN days = 0 THEN 'due_today'
+               ELSE 'due_soon'
+             END AS event_type,
+             CASE
+               WHEN days < 0 THEN 'Orden de compra vencida'
+               WHEN days = 0 THEN 'Orden de compra vence hoy'
+               ELSE 'Orden de compra proxima a vencer'
+             END AS event_title
+           FROM candidates
+           WHERE days <= 3
+         )
+         INSERT INTO public.notifications (
+           supplier_id,
+           title,
+           message,
+           notification_type,
+           related_record_id
+         )
+         SELECT
+           e.supplier_id,
+           e.event_title,
+           CONCAT(
+             'La orden de compra ', e.po_number,
+             ' tiene fecha compromiso ',
+             TO_CHAR(e.due_date, 'DD/MM/YYYY'),
+             '. Consulta la orden en el portal.'
+           ),
+           CONCAT(
+             $2::text, ':', e.event_type, ':',
+             TO_CHAR(e.due_date, 'YYYY-MM-DD')
+           ),
+           e.id
+         FROM events e
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM public.notifications n
+           WHERE n.supplier_id = e.supplier_id
+             AND n.related_record_id = e.id
+             AND n.notification_type = CONCAT(
+               $2::text, ':', e.event_type, ':',
+               TO_CHAR(e.due_date, 'YYYY-MM-DD')
+             )
+         )`,
+        [supplierId, user.role],
+      );
+    });
+  }
+
+  async notifications(user: PortalAuthUser): Promise<Record<string, unknown>[]> {
+    const access = this.notificationAccess(user);
+    await this.generateOrderDueNotifications(user);
+
     return await this.dataSource.query(
-      `SELECT notifications.id, notifications.activity_id,
-              notifications.recipient_role, notifications.title,
-              notifications.message, notifications.read_at, notifications.created_at,
-              notifications.supplier_id, notifications.supplier_name,
-              notifications.order_numbers
-       FROM (
-         SELECT n.id::text AS id, n.activity_id::text AS activity_id,
-                n.recipient_role, n.title, n.message, n.read_at, n.created_at,
-                a.supplier_id::text AS supplier_id, s.name AS supplier_name,
-                b.order_numbers
-         FROM portal_appointment_notifications n
-         JOIN portal_appointment_activity a ON a.id = n.activity_id
-         JOIN suppliers s ON s.id = a.supplier_id
-         JOIN portal_appointment_bookings b ON b.id = a.booking_id
-         WHERE n.recipient_role = $1
-         UNION ALL
-         SELECT n.id::text AS id, NULL::text AS activity_id,
-                n.recipient_role, n.title, n.message, n.read_at, n.created_at,
-                n.supplier_id::text AS supplier_id, s.name AS supplier_name,
-                ARRAY[n.po_number]::text[] AS order_numbers
-         FROM purchase_order_commitment_date_notifications n
-         JOIN suppliers s ON s.id = n.supplier_id
-         WHERE n.recipient_role = $1
-       ) notifications
-       ORDER BY notifications.created_at DESC
+      `SELECT *
+       FROM (${this.notificationQuery()}) notifications
+       ORDER BY created_at DESC
        LIMIT 100`,
-      [user.role],
+      [
+        access.recipient,
+        access.supplierId,
+        access.subject,
+        access.isBuyer,
+      ],
     ) as Array<Record<string, unknown>>;
   }
 
@@ -297,30 +515,41 @@ export class AppointmentsService {
     user: PortalAuthUser,
     notificationId: string,
   ): Promise<{ read: boolean }> {
-    if (!['admin', 'buyer', 'cedis'].includes(user.role)) {
-      throw new ForbiddenException('No tienes permiso para actualizar estas notificaciones.');
-    }
-    this.requireUuid(notificationId, 'La notificación');
+    this.requireUuid(notificationId, 'La notificacion');
+
+    const access = this.notificationAccess(user);
+
     const rows = await this.dataSource.query(
-      `UPDATE portal_appointment_notifications
-       SET read_at = COALESCE(read_at, NOW())
-       WHERE id = $1::uuid AND recipient_role = $2
-       RETURNING id`,
-      [notificationId, user.role],
+      `INSERT INTO portal_notification_user_reads (
+         notification_source,
+         notification_id,
+         keycloak_user_id
+       )
+       SELECT notification_source, id::uuid, $3
+       FROM (${this.notificationQuery()}) authorized
+       WHERE id = $5::text
+       ON CONFLICT (
+         notification_source,
+         notification_id,
+         keycloak_user_id
+       )
+       DO UPDATE SET read_at = portal_notification_user_reads.read_at
+       RETURNING notification_id AS id`,
+      [
+        access.recipient,
+        access.supplierId,
+        access.subject,
+        access.isBuyer,
+        notificationId,
+      ],
     ) as Array<{ id: string }>;
+
     if (!rows.length) {
-      const commitmentRows = await this.dataSource.query(
-        `UPDATE purchase_order_commitment_date_notifications
-         SET read_at = COALESCE(read_at, NOW())
-         WHERE id = $1::uuid AND recipient_role = $2
-         RETURNING id`,
-        [notificationId, user.role],
-      ) as Array<{ id: string }>;
-      if (!commitmentRows.length) throw new NotFoundException('No se encontró la notificación.');
+      throw new NotFoundException('No se encontro la notificacion.');
     }
+
     return { read: true };
   }
-
   async availability(user: PortalAuthUser, dateValue: unknown): Promise<{ occupiedTimes: string[] }> {
     this.requireProvider(user);
     const date = this.parseDate(dateValue);
@@ -594,10 +823,59 @@ export class AppointmentsService {
     });
   }
 
+  async confirmPriceTolerance(
+    user: PortalAuthUser,
+    id: string,
+    body: unknown,
+  ): Promise<Record<string, unknown>> {
+
+    this.requireProvider(user);
+    this.requireUuid(id, 'La cita');
+
+    if (
+      process.env.GANON_PRICE_TOLERANCE_ENABLED !== 'true' &&
+      process.env.GANON_MANUAL_REVIEW_CONFIRMATION_ENABLED !== 'true' &&
+      !(
+        process.env.NODE_ENV === 'development' &&
+        process.env.GANON_DOCUMENT_REVIEW_TEST_MODE === 'true' &&
+        process.env.DB_DATABASE === 'ganon_portal_test'
+      )
+    ) {
+      throw new ConflictException(
+        'La confirmacion por tolerancia comercial no esta habilitada.',
+      );
+    }
+
+    if (!isRecord(body)) {
+      throw new BadRequestException(
+        'Debes aceptar el analisis comercial vigente.',
+      );
+    }
+
+    const analysisHash =
+      typeof body.analysisHash === 'string'
+        ? body.analysisHash.trim()
+        : '';
+
+    if (!/^[a-f0-9]{64}$/.test(analysisHash)) {
+      throw new BadRequestException(
+        'El identificador del analisis no es valido.',
+      );
+    }
+
+    return this.retryValidation(
+      user,
+      id,
+      true,
+      analysisHash,
+    );
+  }
+
   async retryValidation(
     user: PortalAuthUser,
     id: string,
     approvedEquivalence = false,
+    commercialAcceptanceHash?: string,
   ): Promise<Record<string, unknown>> {
     let supplierId: string;
 
@@ -638,16 +916,69 @@ export class AppointmentsService {
     if (!storedBooking) {
       throw new NotFoundException('No se encontró la cita solicitada.');
     }
-    if (storedBooking.status !== 'validation_error' && !(approvedEquivalence && storedBooking.status === 'pending_document_review')) {
+    const allowManualReviewRetry =
+      process.env.GANON_MANUAL_REVIEW_CONFIRMATION_ENABLED === 'true' &&
+      user.role === 'provider' &&
+      storedBooking.status === 'pending_document_review';
+
+    if (
+      storedBooking.status !== 'validation_error' &&
+      !(approvedEquivalence && storedBooking.status === 'pending_document_review') &&
+      !allowManualReviewRetry
+    ) {
       throw new ConflictException(
         `Solo se puede reintentar una cita en estado validation_error (estado actual: ${storedBooking.status}).`,
       );
+    }
+
+    if (commercialAcceptanceHash) {
+      this.requireProvider(user);
+
+      const result = isRecord(storedBooking.validation_result)
+        ? storedBooking.validation_result
+        : {};
+
+      const comparison = isRecord(result.comparison)
+        ? result.comparison
+        : {};
+
+      const commercialReview = isRecord(comparison.commercialReview)
+        ? comparison.commercialReview
+        : {};
+
+      if (
+        storedBooking.status !== 'pending_document_review' ||
+        !(
+          (
+            process.env.GANON_PRICE_TOLERANCE_ENABLED === 'true' &&
+            commercialReview.candidate === true &&
+            commercialReview.canConfirm === true
+          ) ||
+          (
+            process.env.GANON_MANUAL_REVIEW_CONFIRMATION_ENABLED === 'true' &&
+            commercialReview.manualReviewCandidate === true &&
+            commercialReview.manualCanConfirm === true
+          ) ||
+          (
+            process.env.NODE_ENV === 'development' &&
+            process.env.DB_DATABASE === 'ganon_portal_test' &&
+            process.env.GANON_DOCUMENT_REVIEW_TEST_MODE === 'true' &&
+            commercialReview.temporaryCanConfirm === true
+          )
+        ) ||
+        commercialReview.analysisHash !== commercialAcceptanceHash
+      ) {
+        throw new ConflictException(
+          'La cita no tiene una diferencia comercial autorizada vigente.',
+        );
+      }
     }
 
     const docRows = (await this.dataSource.query(
       `SELECT id::text AS id, file_name, mime_type, file_size, file_path, created_at
        FROM portal_appointment_documents
        WHERE booking_id = $1::uuid AND supplier_id = $2::uuid
+         AND excluded_at IS NULL
        ORDER BY created_at ASC`,
       [id, supplierId],
     )) as Array<{
@@ -710,10 +1041,14 @@ export class AppointmentsService {
        WHERE id = $1::uuid
          AND supplier_id = $2::uuid
          AND status = $4
+         AND validation_result IS NOT DISTINCT FROM $5::jsonb
        RETURNING id::text AS id, supplier_id::text AS supplier_id,
                  order_numbers, validation_result, appointment_date::text AS date,
                  appointment_time::text AS time, status`,
-      [id, supplierId, validationAttemptId, storedBooking.status],
+      [id, supplierId, validationAttemptId, storedBooking.status,
+        storedBooking.validation_result == null
+          ? null
+          : JSON.stringify(storedBooking.validation_result)],
     );
     const rows = (Array.isArray(rawRows?.[0]) ? rawRows[0] : rawRows) as Array<
       Record<string, unknown> & { order_numbers: string[] }
@@ -742,7 +1077,257 @@ export class AppointmentsService {
       notes: '',
       invoiceType: 'Factura de entrega',
       actor: user,
+      commercialAcceptanceHash,
     });
+  }
+
+  async listAppointmentDocuments(
+    user: PortalAuthUser,
+    id: string,
+  ): Promise<Record<string, unknown>> {
+    const supplierId = this.requireProvider(user);
+    this.requireUuid(id, 'La cita');
+
+    const rows = await this.dataSource.query(
+      `SELECT b.status,
+              b.validation_result,
+              d.id::text AS document_id,
+              d.file_name,
+              d.mime_type,
+              d.file_size,
+              d.excluded_at,
+              d.exclusion_reason
+       FROM portal_appointment_bookings b
+       LEFT JOIN portal_appointment_documents d
+         ON d.booking_id = b.id
+        AND d.supplier_id = b.supplier_id
+       WHERE b.id = $1::uuid
+         AND b.supplier_id = $2::uuid
+       ORDER BY d.created_at, d.id`,
+      [id, supplierId],
+    ) as Array<{
+      status: string;
+      validation_result: unknown;
+      document_id: string | null;
+      file_name: string | null;
+      mime_type: string | null;
+      file_size: number | null;
+      excluded_at: string | null;
+      exclusion_reason: string | null;
+    }>;
+
+    if (!rows.length) {
+      throw new NotFoundException(
+        'No se encontro la cita de tu proveedor.',
+      );
+    }
+
+    const vr = isRecord(rows[0].validation_result)
+      ? rows[0].validation_result
+      : {};
+
+    const diagnostics = Array.isArray(vr.diagnosticoDocumentos)
+      ? vr.diagnosticoDocumentos
+      : [];
+
+    const issues = Array.isArray(vr.inconsistenciasDocumentos)
+      ? vr.inconsistenciasDocumentos
+      : [];
+
+    const documents = rows
+      .filter((row) => row.document_id !== null)
+      .map((row) => {
+        const sameName = rows.filter(
+          (other) =>
+            other.file_name === row.file_name &&
+            !other.excluded_at,
+        );
+
+        const issue = issues.find(
+          (item) =>
+            isRecord(item) &&
+            item.archivo === row.file_name,
+        );
+
+        const diagnostic = issue || diagnostics.find(
+          (item) =>
+            isRecord(item) &&
+            item.archivo === row.file_name,
+        );
+
+        const canExclude =
+          rows[0].status === 'pending_document_review' &&
+          !row.excluded_at &&
+          /\.(xml|pdf)$/i.test(String(row.file_name || ''));
+
+        return {
+          id: row.document_id,
+          name: row.file_name,
+          mimeType: row.mime_type,
+          size: Number(row.file_size),
+          excluded: Boolean(row.excluded_at),
+          excludedAt: row.excluded_at,
+          exclusionReason: row.exclusion_reason,
+          diagnostic: sameName.length === 1
+            ? diagnostic || null
+            : null,
+          canExclude,
+        };
+      });
+
+    return {
+      bookingId: id,
+      status: rows[0].status,
+      documents,
+    };
+  }
+
+  async excludeDocument(
+    user: PortalAuthUser,
+    id: string,
+    documentId: string,
+  ): Promise<Record<string, unknown>> {
+    const supplierId = this.requireProvider(user);
+
+    this.requireUuid(id, 'La cita');
+    this.requireUuid(documentId, 'El documento');
+
+    const actor = user.subject || user.id;
+
+    if (!actor) {
+      throw new ForbiddenException(
+        'No se pudo identificar al usuario.',
+      );
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      const bookings = await manager.query(
+        `SELECT id, status, validation_result
+         FROM portal_appointment_bookings
+         WHERE id = $1::uuid
+           AND supplier_id = $2::uuid
+         FOR UPDATE`,
+        [id, supplierId],
+      ) as Array<{
+        id: string;
+        status: string;
+        validation_result: unknown;
+      }>;
+
+      const booking = bookings[0];
+
+      if (!booking) {
+        throw new NotFoundException(
+          'No se encontro la cita de tu proveedor.',
+        );
+      }
+
+      if (booking.status !== 'pending_document_review') {
+        throw new ConflictException(
+          'Solo puedes retirar documentos de una cita pendiente de revision.',
+        );
+      }
+
+      const docs = await manager.query(
+        `SELECT id::text AS id, file_name, mime_type
+         FROM portal_appointment_documents
+         WHERE booking_id = $1::uuid
+           AND supplier_id = $2::uuid
+           AND excluded_at IS NULL
+         FOR UPDATE`,
+        [id, supplierId],
+      ) as Array<{
+        id: string;
+        file_name: string;
+        mime_type: string;
+      }>;
+
+      const document = docs.find(
+        (doc) => doc.id === documentId,
+      );
+
+      if (!document) {
+        throw new NotFoundException(
+          'El documento no existe o ya fue retirado.',
+        );
+      }
+
+      if (!/\.(xml|pdf)$/i.test(document.file_name)) {
+        throw new BadRequestException(
+          'Solo se pueden retirar documentos XML y PDF.',
+        );
+      }
+
+      const reason =
+        'Documento retirado por el proveedor para correccion documental.';
+
+      await manager.query(
+        `UPDATE portal_appointment_documents
+         SET excluded_at = NOW(),
+             excluded_by = $4,
+             exclusion_reason = $5
+         WHERE id = $1::uuid
+           AND booking_id = $2::uuid
+           AND supplier_id = $3::uuid
+           AND excluded_at IS NULL`,
+        [documentId, id, supplierId, actor, reason],
+      );
+
+      await manager.query(
+        `UPDATE portal_appointment_bookings
+         SET validation_result = jsonb_set(
+               (COALESCE(validation_result, '{}'::jsonb) - 'comparison'),
+               '{documentRevision}',
+               to_jsonb($3::text),
+               true
+             ),
+             updated_at = NOW()
+         WHERE id = $1::uuid
+           AND supplier_id = $2::uuid`,
+        [id, supplierId, randomUUID()],
+      );
+
+      return {
+        bookingId: id,
+        documentId,
+        fileName: document.file_name,
+        status: 'pending_document_review',
+        excluded: true,
+        requiresRevalidation: true,
+        message:
+          'Documento retirado. Los demas archivos se conservaron.',
+      };
+    });
+  }
+
+  async revalidateDocuments(
+    user: PortalAuthUser,
+    id: string,
+  ): Promise<Record<string, unknown>> {
+    const supplierId = this.requireProvider(user);
+    this.requireUuid(id, 'La cita');
+
+    const rows = await this.dataSource.query(
+      `SELECT id::text AS id, status
+       FROM portal_appointment_bookings
+       WHERE id = $1::uuid
+         AND supplier_id = $2::uuid`,
+      [id, supplierId],
+    ) as Array<{ id: string; status: string }>;
+
+    if (!rows[0]) {
+      throw new NotFoundException(
+        'No se encontro la cita de tu proveedor.',
+      );
+    }
+
+    if (rows[0].status !== 'pending_document_review') {
+      throw new ConflictException(
+        'Solo se pueden revalidar citas pendientes de revision documental.',
+      );
+    }
+
+    return this.retryValidation(user, id, true);
   }
 
   private async retainRetryValidationError(
@@ -786,6 +1371,7 @@ export class AppointmentsService {
     notes: string;
     invoiceType: string;
     actor?: PortalAuthUser;
+    commercialAcceptanceHash?: string;
   }): Promise<Record<string, unknown>> {
     const {
       bookingId,
@@ -801,6 +1387,94 @@ export class AppointmentsService {
     const selectedOrders = (Array.isArray(booking.order_numbers) ? booking.order_numbers : [])
       .map((oc) => typeof oc === 'string' ? oc.trim() : '')
       .filter(Boolean);
+    try {
+      await this.dataSource.transaction(async (manager) => {
+        await manager.query(
+          `SELECT id
+           FROM portal_appointment_bookings
+           WHERE id = $1::uuid
+             AND supplier_id = $2::uuid
+           FOR UPDATE`,
+          [bookingId, supplierId],
+        );
+
+        await manager.query(
+          `WITH booking_context AS (
+             SELECT b.id,
+                    b.supplier_id,
+                    b.order_numbers,
+                    b.validation_attempt_id
+             FROM portal_appointment_bookings b
+             WHERE b.id = $1::uuid
+               AND b.supplier_id = $2::uuid
+               AND b.validation_attempt_id = $3::uuid
+               AND b.status = 'pending_document_validation'
+               AND EXISTS (
+                 SELECT 1
+                 FROM portal_appointment_documents d
+                 WHERE d.booking_id = b.id
+                   AND d.supplier_id = b.supplier_id
+                   AND d.excluded_at IS NULL
+               )
+           ),
+           events AS (
+             SELECT
+               b.supplier_id,
+               b.id AS related_id,
+               'provider:invoice_received' AS event_type,
+               'Facturas recibidas correctamente' AS title,
+               CONCAT(
+                 'Se recibieron los documentos de las OC ',
+                 array_to_string(b.order_numbers, ', '),
+                 '. La documentacion fue guardada en el portal.'
+               ) AS message
+             FROM booking_context b
+
+             UNION ALL
+
+             SELECT
+               b.supplier_id,
+               b.validation_attempt_id,
+               'provider:invoice_processing',
+               'Validacion documental iniciada',
+               CONCAT(
+                 'Se inicio el analisis de las facturas de las OC ',
+                 array_to_string(b.order_numbers, ', '),
+                 '. Recibiras un aviso con el resultado.'
+               )
+             FROM booking_context b
+           )
+           INSERT INTO public.notifications (
+             supplier_id,
+             title,
+             message,
+             notification_type,
+             related_record_id
+           )
+           SELECT
+             e.supplier_id,
+             e.title,
+             e.message,
+             e.event_type,
+             e.related_id
+           FROM events e
+           WHERE NOT EXISTS (
+             SELECT 1
+             FROM public.notifications n
+             WHERE n.supplier_id = e.supplier_id
+               AND n.related_record_id = e.related_id
+               AND n.notification_type = e.event_type
+           )`,
+          [bookingId, supplierId, validationAttemptId],
+        );
+      });
+    } catch (error) {
+      console.error(
+        'No se pudieron registrar los avisos de procesamiento documental.',
+        bookingId,
+      );
+    }
+
     const storedValidationResult = isRecord(booking.validation_result)
       ? booking.validation_result
       : {};
@@ -845,6 +1519,102 @@ export class AppointmentsService {
           'La cita cambió de estado o pertenece a otro intento de validación.',
         );
       }
+      try {
+        await this.dataSource.transaction(async (manager) => {
+          await manager.query(
+            `SELECT id
+             FROM portal_appointment_bookings
+             WHERE id = $1::uuid
+               AND supplier_id = $2::uuid
+             FOR UPDATE`,
+            [bookingId, supplierId],
+          );
+
+          await manager.query(
+            `INSERT INTO public.notifications (
+               supplier_id,
+               title,
+               message,
+               notification_type,
+               related_record_id
+             )
+             SELECT
+               b.supplier_id,
+               'Error de validacion documental',
+               CONCAT(
+                 'No fue posible completar el analisis de las facturas de las OC ',
+                 array_to_string(b.order_numbers, ', '),
+                 '. Consulta el estado de tu cita y utiliza la opcion de reintentar validacion cuando este disponible.'
+               ),
+               'provider:invoice_validation_error',
+               b.validation_attempt_id
+             FROM portal_appointment_bookings b
+             WHERE b.id = $1::uuid
+               AND b.supplier_id = $2::uuid
+               AND b.validation_attempt_id = $3::uuid
+               AND b.status = 'validation_error'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.notifications n
+                 WHERE n.supplier_id = b.supplier_id
+                   AND n.related_record_id = b.validation_attempt_id
+                   AND n.notification_type = 'provider:invoice_validation_error'
+               )`,
+            [bookingId, supplierId, validationAttemptId],
+          );
+        });
+      } catch {
+        console.error(
+          'No se pudo registrar el aviso de error para el proveedor.',
+        );
+      }
+
+      try {
+        await this.dataSource.transaction(async (manager) => {
+          await manager.query(
+            `SELECT pg_advisory_xact_lock(
+               hashtext('ganon_integration_errors')
+             )`,
+          );
+
+          await manager.query(
+            `INSERT INTO public.notifications (
+               supplier_id,
+               title,
+               message,
+               notification_type,
+               related_record_id
+             )
+             SELECT
+               b.supplier_id,
+               'Error de integracion documental',
+               CONCAT(
+                 'No se completo la validacion documental de las OC ',
+                 array_to_string(b.order_numbers, ', '),
+                 '. Revisa la conexion con n8n.'
+               ),
+               'admin:integration_error',
+               b.id
+             FROM portal_appointment_bookings b
+             WHERE b.id = $1::uuid
+               AND b.status = 'validation_error'
+               AND b.validation_attempt_id = $2::uuid
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.notifications n
+                 WHERE n.notification_type = 'admin:integration_error'
+                   AND n.related_record_id = b.id
+                   AND n.created_at > NOW() - INTERVAL '24 hours'
+               )`,
+            [bookingId, validationAttemptId],
+          );
+        });
+      } catch {
+        console.error(
+          'No se pudo registrar el aviso de error documental.',
+        );
+      }
+
       return {
         ...booking,
         status: 'validation_error',
@@ -919,6 +1689,61 @@ export class AppointmentsService {
         inconsistencies.push('n8n no entregó facturas con partidas para comparar.');
       }
 
+      // GANON CFDI CURRENCY VERIFICATION
+
+      const xmlCurrencies = new Map<string, string>();
+      const repeatedXmlUuids = new Set<string>();
+      let invalidCurrencyXml = false;
+
+      for (const file of n8nFiles) {
+        if (!file.fileName.toLowerCase().endsWith('.xml')) {
+          continue;
+        }
+
+        const identity = readCfdiCurrency(file.buffer);
+
+        if (!identity) {
+          invalidCurrencyXml = true;
+          continue;
+        }
+
+        if (xmlCurrencies.has(identity.uuid)) {
+          repeatedXmlUuids.add(identity.uuid);
+          continue;
+        }
+
+        xmlCurrencies.set(identity.uuid, identity.currency);
+      }
+
+      let allInvoiceCurrenciesVerified =
+        invoices.length > 0 &&
+        !invalidCurrencyXml &&
+        repeatedXmlUuids.size === 0;
+
+      for (const invoice of invoices) {
+        const uuid = String(invoice.uuid || '')
+          .trim()
+          .toUpperCase();
+
+        const reportedCurrency = String(invoice.currency || '')
+          .trim()
+          .toUpperCase();
+
+        const xmlCurrency = xmlCurrencies.get(uuid);
+
+        if (
+          !xmlCurrency ||
+          repeatedXmlUuids.has(uuid) ||
+          (reportedCurrency && reportedCurrency !== xmlCurrency)
+        ) {
+          invoice.currency = null;
+          allInvoiceCurrenciesVerified = false;
+          continue;
+        }
+
+        invoice.currency = xmlCurrency;
+      }
+
       const duplicateInvoiceIdentities = await this.findDuplicateInvoiceIdentities(
         manager,
         supplierId,
@@ -951,6 +1776,26 @@ export class AppointmentsService {
               description: row.description,
               unit: row.unit,
               unitPrice: row.unit_price,
+              syncSource: row.sync_source ?? null,
+              currency: row.po_currency ?? null,
+              priceIncludesTax:
+                row.fiscal_verified_at &&
+                row.fiscal_evidence &&
+                typeof row.price_includes_tax === 'boolean' &&
+                Number(row.fiscal_evidence.unitPrice) === Number(row.unit_price)
+                  ? row.price_includes_tax
+                  : undefined,
+              taxRate:
+                row.fiscal_verified_at &&
+                row.fiscal_evidence &&
+                Number(row.fiscal_evidence.unitPrice) === Number(row.unit_price) &&
+                row.tax_rate !== null &&
+                row.tax_rate !== undefined &&
+                Number.isFinite(Number(row.tax_rate)) &&
+                Number(row.tax_rate) >= 0 &&
+                Number(row.tax_rate) <= 1
+                  ? Number(row.tax_rate)
+                  : undefined,
               quantityOrdered: row.quantity_ordered,
               physicalDelivered: row.physical_delivered,
               committedQuantity: committed,
@@ -995,9 +1840,264 @@ export class AppointmentsService {
         comparison.documentedLinesByOrder = {};
         comparison.reviewReason = [...new Set(inconsistencies)].join(' ');
       }
+      // GANON COMMERCIAL AUTHORIZATION
+
+      const commercialReview = isRecord(comparison.commercialReview)
+        ? comparison.commercialReview
+        : null;
+
+      const commercialAcceptanceHash =
+        params.commercialAcceptanceHash;
+
+      const eligibleOrders =
+        Array.isArray(commercialReview?.eligibleOrders)
+          ? commercialReview.eligibleOrders.map(String)
+          : [];
+
+      const rawEligibleLines =
+        commercialReview?.eligibleDocumentedLines;
+
+      const eligibleDocumentedLines:
+        Record<string, Array<Record<string, unknown>>> = {};
+
+      if (isRecord(rawEligibleLines)) {
+        for (const [orderNumber, lines] of Object.entries(rawEligibleLines)) {
+          if (Array.isArray(lines) && lines.every(isRecord)) {
+            eligibleDocumentedLines[orderNumber] = lines;
+          }
+        }
+      }
+
+      const validDocumentedOrders =
+        eligibleOrders.length > 0 &&
+        new Set(eligibleOrders).size === selectedOrders.length &&
+        selectedOrders.every((orderNumber) =>
+          eligibleOrders.includes(orderNumber) &&
+          eligibleDocumentedLines[orderNumber]?.length > 0 &&
+          eligibleDocumentedLines[orderNumber].every((line) =>
+            typeof line.lineId === 'string' &&
+            Number.isFinite(Number(line.documentedQty)) &&
+            Number(line.documentedQty) > 0
+          )
+        );
+
+      const validInvoiceRfc =
+        comparison.invoices.length > 0 &&
+        comparison.invoices.every(
+          (invoice) => invoice.rfcValidated === true
+        );
+
+      // GANON TEMPORARY REVIEW AUTHORIZATION
+
+      const temporaryReviewEnabled =
+        process.env.DB_DATABASE === 'ganon_portal_test' &&
+        process.env.NODE_ENV === 'development' &&
+        process.env.GANON_DOCUMENT_REVIEW_TEST_MODE === 'true';
+
+      const temporaryReviewEligibility =
+        temporaryReviewEnabled &&
+        commercialReview?.temporaryReviewCandidate === true &&
+        comparison.status === 'review_required' &&
+        comparison.documentValidationStatus === 'validated' &&
+        validInvoiceRfc &&
+        validDocumentedOrders &&
+        allInvoiceCurrenciesVerified &&
+        !duplicateInvoiceIdentities.length &&
+        !n8nResult.duplicados.length &&
+        !inconsistencies.length &&
+        !unauthorizedOrdersSet.size &&
+        !ambiguousOrderNumbers.size;
+
+      // GANON MANUAL CONFIRMATION SERVICE
+
+      const manualEligibleOrders: string[] =
+        Array.isArray(commercialReview?.manualEligibleOrders)
+          ? commercialReview.manualEligibleOrders.filter(
+              (order: unknown): order is string =>
+                typeof order === 'string' && order.length > 0
+            )
+          : [];
+
+      const validManualOrders =
+        manualEligibleOrders.length > 0 &&
+        manualEligibleOrders.length === booking.order_numbers.length &&
+        new Set(manualEligibleOrders).size === manualEligibleOrders.length &&
+        booking.order_numbers.every(order =>
+          manualEligibleOrders.includes(order)
+        );
+
+      const manualReviewEligibility =
+        process.env.GANON_MANUAL_REVIEW_CONFIRMATION_ENABLED === 'true' &&
+        commercialReview?.manualReviewCandidate === true &&
+        comparison.status === 'review_required' &&
+        comparison.documentValidationStatus === 'validated' &&
+        validInvoiceRfc &&
+        validManualOrders &&
+        allInvoiceCurrenciesVerified &&
+        !duplicateInvoiceIdentities.length &&
+        !n8nResult.duplicados.length &&
+        !inconsistencies.length &&
+        !unauthorizedOrdersSet.size &&
+        !ambiguousOrderNumbers.size;
+
+      const commercialEligibility =
+        commercialReview !== null &&
+        commercialReview.candidate === true &&
+        allInvoiceCurrenciesVerified &&
+        commercialReview.toleranceEnabled === true &&
+        process.env.GANON_PRICE_TOLERANCE_ENABLED === 'true' &&
+        comparison.status === 'review_required' &&
+        comparison.documentValidationStatus === 'validated' &&
+        validInvoiceRfc &&
+        validDocumentedOrders &&
+        !duplicateInvoiceIdentities.length &&
+        !n8nResult.duplicados.length &&
+        !inconsistencies.length &&
+        !unauthorizedOrdersSet.size &&
+        !ambiguousOrderNumbers.size;
+
+      let commercialAppointmentIsCurrent = false;
+
+      if (commercialEligibility || temporaryReviewEligibility || manualReviewEligibility || commercialAcceptanceHash) {
+        const validityRows = await manager.query(
+          `SELECT
+             (
+               appointment_date + appointment_time >
+               NOW() AT TIME ZONE 'America/Mexico_City'
+             ) AS is_current
+           FROM portal_appointment_bookings
+           WHERE id = $1::uuid
+             AND supplier_id = $2::uuid
+             AND validation_attempt_id = $3::uuid
+             AND status = 'pending_document_validation'
+           FOR UPDATE`,
+          [bookingId, supplierId, validationAttemptId],
+        );
+
+        commercialAppointmentIsCurrent =
+          validityRows[0]?.is_current === true;
+      }
+
+      const canAcceptCommercial =
+        commercialEligibility &&
+        commercialAppointmentIsCurrent;
+
+      if (commercialReview) {
+        commercialReview.canConfirm = canAcceptCommercial;
+        commercialReview.manualCanConfirm =
+          manualReviewEligibility &&
+          commercialAppointmentIsCurrent;
+        commercialReview.temporaryCanConfirm =
+          temporaryReviewEligibility &&
+          commercialAppointmentIsCurrent;
+        commercialReview.serverEligibility = commercialEligibility;
+        commercialReview.xmlCurrencyVerified =
+          allInvoiceCurrenciesVerified;
+        commercialReview.appointmentIsCurrent =
+          commercialAppointmentIsCurrent;
+        commercialReview.accepted = false;
+      }
+
+      if (commercialAcceptanceHash) {
+        const hashMatches =
+          commercialReview?.analysisHash === commercialAcceptanceHash;
+
+        if (
+          commercialReview &&
+          manualReviewEligibility &&
+          commercialAppointmentIsCurrent &&
+          hashMatches &&
+          actor?.role === 'provider'
+        ) {
+          commercialReview.accepted = true;
+          commercialReview.manualCanConfirm = false;
+          commercialReview.canConfirm = false;
+          commercialReview.temporaryCanConfirm = false;
+          commercialReview.acceptedAt = new Date().toISOString();
+          commercialReview.acceptedBy = actor.subject;
+          commercialReview.acceptedByName = actor.name;
+          commercialReview.acceptedAnalysisHash = commercialAcceptanceHash;
+          commercialReview.acceptedInconsistencies = [
+            ...comparison.inconsistencies,
+          ];
+
+          comparison.validationMode = 'manual_review_accepted';
+          comparison.confirmedOrders = manualEligibleOrders;
+          comparison.releasedOrders = [];
+          comparison.documentedLinesByOrder = {};
+        } else if (
+          commercialReview &&
+          (
+            canAcceptCommercial ||
+            (
+              temporaryReviewEligibility &&
+              commercialAppointmentIsCurrent
+            )
+          ) &&
+          hashMatches &&
+          actor?.role === 'provider'
+        ) {
+          commercialReview.accepted = true;
+          commercialReview.canConfirm = false;
+          commercialReview.acceptedAt = new Date().toISOString();
+          commercialReview.acceptedBy = actor.subject;
+          commercialReview.acceptedByName = actor.name;
+          commercialReview.acceptedAnalysisHash =
+            commercialAcceptanceHash;
+
+          commercialReview.acceptedInconsistencies = [
+            ...comparison.inconsistencies,
+          ];
+
+          comparison.status = 'validated';
+          comparison.confirmedOrders = eligibleOrders;
+          comparison.releasedOrders = [];
+          comparison.documentedLinesByOrder =
+            eligibleDocumentedLines;
+
+          commercialReview.temporaryCanConfirm = false;
+
+          comparison.validationMode =
+            canAcceptCommercial
+              ? 'commercial_tolerance_accepted'
+              : 'temporary_exception_accepted';
+
+          comparison.inconsistencies = [];
+          comparison.reviewReason = null;
+        } else {
+          if (comparison.status === 'validated') {
+            comparison.status = 'review_required';
+            comparison.confirmedOrders = [];
+            comparison.releasedOrders = [];
+            comparison.documentedLinesByOrder = {};
+          }
+
+          comparison.inconsistencies.push(
+            'La aceptacion comercial ya no corresponde al analisis vigente. Revisa nuevamente el resultado.',
+          );
+
+          if (commercialReview) {
+            commercialReview.accepted = false;
+            commercialReview.acceptanceRejected = true;
+          }
+        }
+      }
+
       const finalStatus = comparison.status;
-      const confirmedOrders = finalStatus === 'validated' ? comparison.confirmedOrders : [];
-      const releasedOrders = finalStatus === 'validated' ? comparison.releasedOrders : [];
+
+      const manualConfirmationAccepted =
+        comparison.validationMode === 'manual_review_accepted' &&
+        commercialReview?.accepted === true;
+
+      const confirmedOrders =
+        finalStatus === 'validated' || manualConfirmationAccepted
+          ? comparison.confirmedOrders
+          : [];
+
+      const releasedOrders =
+        finalStatus === 'validated'
+          ? comparison.releasedOrders
+          : [];
       const documentedLinesByOrder = comparison.documentedLinesByOrder;
       const comparisonInconsistencies = comparison.inconsistencies as string[];
       const releaseReasons: Record<string, string> = Object.fromEntries(
@@ -1007,7 +2107,7 @@ export class AppointmentsService {
         ]),
       );
 
-      if (finalStatus !== 'validated' || confirmedOrders.length === 0) {
+      if ((!manualConfirmationAccepted && finalStatus !== 'validated') || confirmedOrders.length === 0) {
         const reviewInconsistencies = [...new Set([
           ...comparisonInconsistencies,
           ...inconsistencies,
@@ -1019,6 +2119,8 @@ export class AppointmentsService {
           comparison,
           inconsistencies: reviewInconsistencies,
           inconsistenciasDetalle: n8nResult.inconsistenciasDetalle || [],
+          diagnosticoDocumentos: n8nResult.diagnosticoDocumentos || [],
+          inconsistenciasDocumentos: n8nResult.inconsistenciasDocumentos || [],
           documentedLinesByOrder: {},
         };
         if (
@@ -1050,6 +2152,40 @@ export class AppointmentsService {
             'La cita cambió de estado durante la validación; se revierte esta ejecución.',
           );
         }
+        await manager.query(
+          `INSERT INTO public.notifications (
+             supplier_id,
+             title,
+             message,
+             notification_type,
+             related_record_id
+           )
+           SELECT
+             b.supplier_id,
+             'Facturas pendientes de revision',
+             CONCAT(
+               'El analisis documental de las OC ',
+               array_to_string(b.order_numbers, ', '),
+               ' requiere revision. Consulta las inconsistencias ',
+               'y realiza las correcciones necesarias en el portal.'
+             ),
+             'provider:invoice_review',
+             b.validation_attempt_id
+           FROM portal_appointment_bookings b
+           WHERE b.id = $1::uuid
+             AND b.supplier_id = $2::uuid
+             AND b.validation_attempt_id = $3::uuid
+             AND b.status = 'pending_document_review'
+             AND NOT EXISTS (
+               SELECT 1
+               FROM public.notifications n
+               WHERE n.supplier_id = b.supplier_id
+                 AND n.related_record_id = b.validation_attempt_id
+                 AND n.notification_type = 'provider:invoice_review'
+             )`,
+          [bookingId, supplierId, validationAttemptId],
+        );
+
         return {
           ...booking,
           status: 'pending_document_review',
@@ -1066,7 +2202,13 @@ export class AppointmentsService {
         };
       }
 
-      await this.persistInvoiceIdentities(manager, supplierId, bookingId, invoices, 'validated');
+      await this.persistInvoiceIdentities(
+        manager,
+        supplierId,
+        bookingId,
+        invoices,
+        manualConfirmationAccepted ? 'review_required' : 'validated',
+      );
       const validationPayload = {
         estadoGeneral: n8nResult.estadoGeneral,
         siguienteEtapa: n8nResult.siguienteEtapa,
@@ -1075,6 +2217,9 @@ export class AppointmentsService {
         confirmedOrders,
         releasedOrders,
         releaseReasons,
+        diagnosticoDocumentos: n8nResult.diagnosticoDocumentos || [],
+        inconsistenciasDocumentos: n8nResult.inconsistenciasDocumentos || [],
+        inconsistenciasDetalle: n8nResult.inconsistenciasDetalle || [],
         documentedLinesByOrder,
       };
 
@@ -1083,7 +2228,11 @@ export class AppointmentsService {
          SET status = 'confirmed',
              order_numbers = $2::text[],
              released_order_numbers = $3::text[],
-             validation_status = 'validated',
+             validation_status = CASE
+               WHEN $4::jsonb->'comparison'->>'validationMode' = 'manual_review_accepted'
+                 THEN 'review_required'
+               ELSE 'validated'
+             END,
              validation_result = $4::jsonb,
              validation_error = NULL,
              confirmed_at = COALESCE(confirmed_at, NOW()),
@@ -1151,6 +2300,14 @@ export class AppointmentsService {
           lines: [],
           qualityLines: [],
           selectedLineIds: selectedLineIdsByOrder[orderNumber] || [],
+          documentedLines: manualConfirmationAccepted
+            ? []
+            : documentedLinesByOrder[orderNumber] || [],
+          ...(manualConfirmationAccepted ? {
+            receptionBlocked: true,
+            manualReviewAccepted: true,
+            reviewObservations: comparisonInconsistencies,
+          } : {}),
           appointmentId,
           remoteAppointmentId: bookingId,
           invoiceAttachment: firstDocument,
@@ -1174,6 +2331,94 @@ export class AppointmentsService {
         );
         receipts.push({ orderNumber, status: receiptData.status, data: receiptData });
       }
+
+      await manager.query(
+        `WITH booking_context AS (
+           SELECT
+             b.id,
+             b.supplier_id,
+             b.order_numbers,
+             b.validation_attempt_id,
+             (
+               SELECT STRING_AGG(
+                 DISTINCT NULLIF(f.value->>'folio', ''),
+                 ', '
+               )
+               FROM jsonb_path_query(
+                 b.validation_result,
+                 '$.documentedLinesByOrder.*[*].invoices[*]'
+               ) AS f(value)
+             ) AS folios
+           FROM portal_appointment_bookings b
+           WHERE b.id = $1::uuid
+             AND b.supplier_id = $2::uuid
+             AND b.validation_attempt_id = $3::uuid
+             AND b.status = 'confirmed'
+             AND b.validation_status = 'validated'
+         ),
+         events AS (
+           SELECT
+             b.supplier_id,
+             b.validation_attempt_id AS related_id,
+             CONCAT(r.role, ':invoice_validated') AS event_type,
+             'Facturas validadas correctamente' AS title,
+             CONCAT(
+               CASE WHEN b.folios IS NOT NULL
+                 THEN CONCAT('Facturas: ', b.folios, '. ')
+                 ELSE ''
+               END,
+               'La documentacion fiscal de las OC ',
+               array_to_string(b.order_numbers, ', '),
+               ' fue validada correctamente.'
+             ) AS message
+           FROM booking_context b
+           CROSS JOIN (VALUES ('provider'), ('cedis')) AS r(role)
+
+           UNION ALL
+
+           SELECT
+             p.supplier_id,
+             p.id,
+             CONCAT(r.role, ':prereceipt_available'),
+             'Prerrecibo disponible',
+             CONCAT(
+               'El prerrecibo ', p.receipt_code,
+               ' de la OC ', p.order_number,
+               ' esta disponible para consulta en el portal.'
+             )
+           FROM portal_appointment_receipts p
+           JOIN booking_context b
+             ON b.id = p.booking_id
+             AND b.supplier_id = p.supplier_id
+           CROSS JOIN (VALUES ('provider'), ('cedis')) AS r(role)
+           WHERE p.order_number = ANY(b.order_numbers)
+             AND p.receipt_code LIKE 'PRE-%'
+         )
+         INSERT INTO public.notifications (
+           supplier_id,
+           title,
+           message,
+           notification_type,
+           related_record_id
+         )
+         SELECT
+           e.supplier_id,
+           e.title,
+           e.message,
+           e.event_type,
+           e.related_id
+         FROM events e
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM public.notifications n
+           WHERE n.supplier_id = e.supplier_id
+             AND n.related_record_id = e.related_id
+             AND n.notification_type = e.event_type
+         )`,
+        [bookingId, supplierId, validationAttemptId],
+      );
+
+
 
       return {
         ...booking,
@@ -1228,6 +2473,8 @@ export class AppointmentsService {
         unit: line.unidad || '',
         unitPrice: line.valorUnitario ?? null,
         amount: line.importe ?? null,
+        taxRate: line.taxRate,
+        taxAmount: line.taxAmount,
         invoiceUuid: line.facturaUuid || '',
         invoiceNumber: line.facturaFolio || '',
         fileName: line.archivoOrigen || '',
@@ -1274,7 +2521,21 @@ export class AppointmentsService {
              SELECT 1
              FROM portal_appointment_receipts par
              WHERE par.booking_id = b.id
-               AND COALESCE(par.status, '') NOT IN ('cancelled', 'void')
+               AND (
+                  COALESCE(par.status, '') NOT IN (
+                    'cancelled',
+                    'void',
+                    'Cita cancelada · disponible para reprogramar'
+                  )
+                  OR (
+                    par.status = 'Cita cancelada · disponible para reprogramar'
+                    AND (
+                      COALESCE(par.receipt_data::jsonb->'lines', 'null'::jsonb) <> '[]'::jsonb
+                      OR COALESCE(par.receipt_data::jsonb->'qualityLines', 'null'::jsonb) <> '[]'::jsonb
+                      OR COALESCE(par.receipt_code, '') NOT LIKE 'PRE-%'
+                    )
+                  )
+                )
            )
            OR (
              paii.invoice_number_normalized IS NOT NULL
@@ -1400,7 +2661,21 @@ export class AppointmentsService {
              SELECT 1
              FROM portal_appointment_receipts par
              WHERE par.booking_id = b.id
-               AND COALESCE(par.status, '') NOT IN ('cancelled', 'void')
+               AND (
+                  COALESCE(par.status, '') NOT IN (
+                    'cancelled',
+                    'void',
+                    'Cita cancelada · disponible para reprogramar'
+                  )
+                  OR (
+                    par.status = 'Cita cancelada · disponible para reprogramar'
+                    AND (
+                      COALESCE(par.receipt_data::jsonb->'lines', 'null'::jsonb) <> '[]'::jsonb
+                      OR COALESCE(par.receipt_data::jsonb->'qualityLines', 'null'::jsonb) <> '[]'::jsonb
+                      OR COALESCE(par.receipt_code, '') NOT LIKE 'PRE-%'
+                    )
+                  )
+                )
            )
            AND NOT (
              paii.invoice_number_normalized IS NOT NULL
@@ -1769,7 +3044,29 @@ export class AppointmentsService {
     if (serialized.length > 1_000_000) {
       throw new BadRequestException('El registro del prerecibo excede el tamaño permitido.');
     }
-    const saved = (await this.dataSource.query(
+    // GANON MANUAL REVIEW RECEIPT PROTECTION
+
+    const manualReviewRows = await this.dataSource.query(
+      `SELECT
+         validation_result->'comparison'->>'validationMode'
+           AS validation_mode
+       FROM portal_appointment_bookings
+       WHERE id = $1::uuid
+         AND supplier_id = $2::uuid`,
+      [id, booking.supplier_id],
+    );
+
+    if (
+      manualReviewRows[0]?.validation_mode ===
+      'manual_review_accepted'
+    ) {
+      throw new ConflictException(
+        'La cita fue confirmada con observaciones. ' +
+        'La recepcion requiere autorizacion previa.',
+      );
+    }
+
+    const saveReceiptRow = async (executor: EntityManager | typeof this.dataSource) => (await executor.query(
       `INSERT INTO portal_appointment_receipts
          (id, booking_id, supplier_id, order_number, receipt_code, status, receipt_data)
        VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::jsonb)
@@ -1779,7 +3076,7 @@ export class AppointmentsService {
                      receipt_data = EXCLUDED.receipt_data,
                      updated_at = NOW()
        WHERE portal_appointment_receipts.supplier_id = EXCLUDED.supplier_id
-       RETURNING order_number, status, receipt_data`,
+       RETURNING id::text AS id, order_number, status, receipt_data`,
       [
         randomUUID(),
         id,
@@ -1790,6 +3087,86 @@ export class AppointmentsService {
         serialized,
       ],
     )) as Array<Record<string, unknown>>;
+
+    const saved = user.role === 'cedis' &&
+      booking.status === 'confirmed' &&
+      status === 'Recibo liberado'
+      ? await this.dataSource.transaction(async (manager) => {
+          await manager.query(
+            `SELECT pg_advisory_xact_lock(
+               hashtext($1::text),
+               hashtext($2::text)
+             )`,
+            [id, orderNumber],
+          );
+
+          const previous = await manager.query(
+            `SELECT status
+             FROM portal_appointment_receipts
+             WHERE booking_id = $1::uuid
+               AND order_number = $2
+               AND supplier_id = $3::uuid
+             FOR UPDATE`,
+            [id, orderNumber, booking.supplier_id],
+          );
+
+          const savedRows = await saveReceiptRow(manager);
+
+          if (!savedRows[0]) {
+            throw new ConflictException(
+              'No se pudo guardar el recibo definitivo.',
+            );
+          }
+
+          if (previous[0]?.status !== 'Recibo liberado') {
+            await manager.query(
+              `INSERT INTO public.notifications (
+                 supplier_id,
+                 title,
+                 message,
+                 notification_type,
+                 related_record_id
+               )
+               SELECT
+                 r.supplier_id,
+                 'Recibo definitivo liberado',
+                 CONCAT(
+                   'El recibo ',
+                   COALESCE(
+                     NULLIF(r.receipt_data->>'receiptNumber', ''),
+                     r.receipt_code
+                   ),
+                   ' de la OC ', r.order_number,
+                   ' fue liberado por CEDIS. ',
+                   'Consulta el documento en el portal.'
+                 ),
+                 recipients.event_type,
+                 r.id
+               FROM portal_appointment_receipts r
+               CROSS JOIN (
+                 VALUES
+                   ('provider:receipt_released'),
+                   ('buyer:receipt_released'),
+                   ('cedis:receipt_released')
+               ) AS recipients(event_type)
+               WHERE r.id = $1::uuid
+                 AND r.supplier_id = $2::uuid
+                 AND r.status = 'Recibo liberado'
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM public.notifications n
+                   WHERE n.supplier_id = r.supplier_id
+                     AND n.related_record_id = r.id
+                     AND n.notification_type = recipients.event_type
+                 )`,
+              [savedRows[0].id, booking.supplier_id],
+            );
+          }
+
+          return savedRows;
+        })
+      : await saveReceiptRow(this.dataSource);
+
     if (!saved[0]) {
       throw new ConflictException('No se pudo actualizar el prerecibo de esta cita.');
     }
@@ -2079,28 +3456,42 @@ export class AppointmentsService {
         activity.reason,
       ],
     );
-    if (activity.actor.role !== 'provider' || activity.action === 'confirmed') return;
+    
     const suppliers = await executor.query(
       `SELECT name FROM suppliers WHERE id = $1::uuid`,
       [activity.supplierId],
     ) as Array<{ name: string }>;
     const supplierName = suppliers[0]?.name || 'El proveedor';
     const orders = activity.orderNumbers.join(', ');
-    const title = activity.action === 'rescheduled'
-      ? 'Cita reprogramada por el proveedor'
-      : activity.action === 'reschedule_rejected'
-        ? 'Solicitud de cambio de cita no disponible'
-        : 'Cita cancelada por el proveedor';
-    const message = activity.action === 'rescheduled'
-      ? `${supplierName} reprogramó la cita de ${orders} del ${activity.previousDate} ${activity.previousTime} al ${activity.newDate} ${activity.newTime}.${activity.reason ? ` Motivo: ${activity.reason}` : ''}`
-      : activity.action === 'reschedule_rejected'
-        ? `${supplierName} solicitó cambiar la cita de ${orders} del ${activity.previousDate} ${activity.previousTime} al ${activity.newDate} ${activity.newTime}, pero el horario ya estaba ocupado.${activity.reason ? ` Motivo: ${activity.reason}` : ''}`
-        : `${supplierName} canceló la cita de ${orders} del ${activity.previousDate} ${activity.previousTime}.`;
-    for (const recipientRole of ['buyer', 'admin', 'cedis']) {
+    const actorName =
+      activity.actor.role === 'provider' ? supplierName :
+      activity.actor.role === 'cedis' ? 'CEDIS' :
+      activity.actor.role === 'admin' ? 'Administracion' :
+      activity.actor.name || 'Portal GANON';
+
+    const title =
+      activity.action === 'confirmed'
+        ? 'Cita confirmada y prerecibo disponible'
+        : activity.action === 'rescheduled'
+          ? 'Cita reprogramada'
+          : activity.action === 'reschedule_rejected'
+            ? 'Solicitud de cambio de cita rechazada'
+            : 'Cita cancelada';
+
+    const message =
+      activity.action === 'confirmed'
+        ? `La cita de ${supplierName} para ${orders} fue confirmada para el ${activity.newDate} a las ${activity.newTime}. El prerecibo esta disponible en el portal.`
+        : activity.action === 'rescheduled'
+          ? `${actorName} reprogramo la cita de ${orders} del ${activity.previousDate} ${activity.previousTime} al ${activity.newDate} ${activity.newTime}.${activity.reason ? ` Motivo: ${activity.reason}` : ''}`
+          : activity.action === 'reschedule_rejected'
+            ? `No fue posible cambiar la cita de ${orders} al ${activity.newDate} ${activity.newTime} porque el horario estaba ocupado.`
+            : `${actorName} cancelo la cita de ${orders} del ${activity.previousDate} ${activity.previousTime}.`;
+    for (const recipientRole of ['admin', 'cedis', 'provider', 'buyer']) {
       await executor.query(
         `INSERT INTO portal_appointment_notifications
            (id, activity_id, recipient_role, title, message)
-         VALUES ($1::uuid, $2::uuid, $3, $4, $5)`,
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5)
+         ON CONFLICT (activity_id, recipient_role) DO NOTHING`,
         [randomUUID(), activityId, recipientRole, title, message],
       );
     }
@@ -2125,12 +3516,18 @@ export class AppointmentsService {
     const poRows = (await executor.query(
       `SELECT po.po_number AS order_number,
               po.supplier_id::text AS po_supplier_id,
+              po.currency AS po_currency,
               pol.id::text AS line_id,
               pol.line_number,
               pol.item_name,
               COALESCE(pol.description, '') AS description,
               COALESCE(pol.unit, '') AS unit,
               COALESCE(pol.unit_price, 0)::numeric AS unit_price,
+              pol.sync_source AS sync_source,
+              pol.price_includes_tax,
+              pol.tax_rate,
+              pol.fiscal_verified_at,
+              pol.fiscal_evidence,
               COALESCE(pol.amount, 0)::numeric AS amount,
               COALESCE(pol.is_closed, false) AS is_closed,
               pol.netsuite_quantity_pending::numeric AS netsuite_quantity_pending,
@@ -2156,12 +3553,18 @@ export class AppointmentsService {
     )) as Array<{
       order_number: string;
       po_supplier_id: string;
+      po_currency?: string | null;
       line_id: string;
       line_number: number | string | null;
       item_name: string;
       description: string;
       unit: string;
       unit_price: string;
+      sync_source?: string | null;
+      price_includes_tax?: boolean | null;
+      tax_rate?: string | number | null;
+      fiscal_verified_at?: Date | string | null;
+      fiscal_evidence?: Record<string, unknown> | null;
       amount: string;
       quantity_ordered: string;
       is_closed?: boolean;

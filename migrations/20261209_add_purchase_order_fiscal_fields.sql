@@ -1,0 +1,9 @@
+﻿BEGIN;
+
+ALTER TABLE public.purchase_order_lines
+ADD COLUMN IF NOT EXISTS price_includes_tax BOOLEAN,
+ADD COLUMN IF NOT EXISTS tax_rate NUMERIC(12,8),
+ADD COLUMN IF NOT EXISTS fiscal_verified_at TIMESTAMPTZ,
+ADD COLUMN IF NOT EXISTS fiscal_evidence JSONB;
+
+COMMIT;

@@ -133,9 +133,14 @@ describe('EvaluationsService signature updates', () => {
         expect.stringContaining('app.commitment_changed_by'),
         ['Proveedor: Usuario proveedor'],
       );
-      expect(manager.query.mock.calls.filter(([query]) =>
-        String(query).includes('INSERT INTO purchase_order_commitment_date_notifications'),
-      )).toHaveLength(3);
+      expect(
+        manager.query.mock.calls
+          .filter(([query]) =>
+            String(query).includes('INSERT INTO purchase_order_commitment_date_notifications'),
+          )
+          .map(([, params]) => params[4])
+          .sort(),
+      ).toEqual(['admin', 'buyer', 'cedis', 'provider']);
     });
 
     it('rejects invalid commitment dates without opening a database transaction', async () => {

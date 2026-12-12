@@ -32,6 +32,8 @@ export interface N8nConsolidatedPartida {
   claveUnidad?: string;
   cantidad: number;
   valorUnitario?: number;
+  taxRate?: number;
+  taxAmount?: number;
   importe?: number;
   facturaUuid: string;
   facturaFolio: string;
@@ -53,6 +55,8 @@ export interface N8nConsolidatedResponse {
   analyses: InvoiceAnalysis[];
   inconsistencias: string[];
   inconsistenciasDetalle: Array<Record<string, unknown>>;
+  diagnosticoDocumentos?: Array<Record<string, unknown>>;
+  inconsistenciasDocumentos?: Array<Record<string, unknown>>;
   duplicados: string[];
   raw: Record<string, unknown>;
 }
@@ -269,6 +273,66 @@ export class N8nDocumentValidationService {
     const duplicados: string[] = [];
     const analyses: InvoiceAnalysis[] = [];
 
+    const readDocumentRecords = (
+      value: unknown,
+    ): Array<Record<string, unknown>> =>
+      Array.isArray(value)
+        ? value.filter(
+            (item): item is Record<string, unknown> =>
+              item !== null &&
+              typeof item === 'object' &&
+              !Array.isArray(item),
+          )
+        : [];
+
+    const diagnosticoDocumentos = readDocumentRecords(
+      record.diagnosticoDocumentos,
+    );
+
+    const inconsistenciasDocumentos = readDocumentRecords(
+      record.inconsistenciasDocumentos,
+    );
+
+    for (const field of [
+      'inconsistencias',
+      'inconsistenciasDetalle',
+      'inconsistenciasDocumentos',
+    ]) {
+      const values = record[field];
+
+      if (!Array.isArray(values)) continue;
+
+      for (const value of values) {
+        if (typeof value === 'string') {
+          if (value.trim()) {
+            inconsistencias.push(value.trim());
+          }
+          continue;
+        }
+
+        if (
+          value !== null &&
+          typeof value === 'object' &&
+          !Array.isArray(value)
+        ) {
+          const detail = value as Record<string, unknown>;
+
+          inconsistenciasDetalle.push(detail);
+
+          const message = firstText(
+            detail.mensaje,
+            detail.descripcion,
+            detail.message,
+            detail.tipo,
+          );
+
+          inconsistencias.push(
+            message || JSON.stringify(detail),
+          );
+        }
+      }
+    }
+
     for (const fItem of facturas) {
       const facturaObj =
         fItem.factura && typeof fItem.factura === 'object'
@@ -424,6 +488,8 @@ export class N8nDocumentValidationService {
                 ? Number(p.valorUnitario)
                 : undefined,
           importe: p.importe != null ? Number(p.importe) : undefined,
+          taxRate: readFiscalNumber(p.taxRate),
+          taxAmount: readFiscalNumber(p.taxAmount),
           facturaUuid,
           facturaFolio,
           archivoOrigen: itemArchivo,
@@ -446,6 +512,8 @@ export class N8nDocumentValidationService {
           unit: unidad,
           unitPrice: rawDecimal(firstScalar(p.precioUnitario, p.valorUnitario, p.unitPrice)),
           amount: rawDecimal(firstScalar(p.importe, p.amount)),
+          taxRate: readFiscalNumber(p.taxRate),
+          taxAmount: readFiscalNumber(p.taxAmount),
           invoiceUuid: facturaUuid,
           invoiceNumber: facturaFolio,
           fileName: itemArchivo,
@@ -460,6 +528,14 @@ export class N8nDocumentValidationService {
         supplierName,
         receiverRfc,
         orderNumbers: [...invoiceOrderNumbers],
+        currency: firstText(
+          facturaObj.moneda,
+          facturaObj.Moneda,
+          facturaObj.currency,
+          fItem.moneda,
+          fItem.Moneda,
+          fItem.currency,
+        ).trim().toUpperCase() || null,
         subtotal: rawDecimal(firstScalar(
           fItem.subtotal, facturaObj.subtotal, fItem.subTotal, facturaObj.subTotal,
         )),
@@ -477,10 +553,35 @@ export class N8nDocumentValidationService {
       ordenesCompraSet: Array.from(ordenesSet),
       partidas,
       analyses,
-      inconsistencias,
-      inconsistenciasDetalle,
+      inconsistencias: [...new Set(inconsistencias.filter(Boolean))],
+      inconsistenciasDetalle: [
+        ...new Map(
+          inconsistenciasDetalle.map(
+            (detail) => [JSON.stringify(detail), detail] as const,
+          ),
+        ).values(),
+      ],
+      diagnosticoDocumentos,
+      inconsistenciasDocumentos,
       duplicados,
       raw: record,
     };
   }
+}
+
+
+function readFiscalNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    return undefined;
+  }
+
+  if (typeof value === 'string' && value.trim() === '') {
+    return undefined;
+  }
+
+  const number = Number(value);
+
+  return Number.isFinite(number) && number >= 0
+    ? number
+    : undefined;
 }

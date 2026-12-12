@@ -135,6 +135,54 @@ export class AppointmentsController {
     return this.appointments.retryValidation(currentUser(request), id);
   }
 
+  @Get(':id/documents')
+  listAppointmentDocuments(
+    @Req() request: Request,
+    @Param('id') id: string,
+  ) {
+    return this.appointments.listAppointmentDocuments(
+      currentUser(request),
+      id,
+    );
+  }
+
+  @Delete(':id/documents/:documentId')
+  excludeDocument(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Param('documentId') documentId: string,
+  ) {
+    return this.appointments.excludeDocument(
+      currentUser(request),
+      id,
+      documentId,
+    );
+  }
+
+  @Post(':id/confirm-price-tolerance')
+  confirmPriceTolerance(
+    @Req() request: Request,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.appointments.confirmPriceTolerance(
+      currentUser(request),
+      id,
+      body,
+    );
+  }
+
+  @Post(':id/revalidate-documents')
+  revalidateDocuments(
+    @Req() request: Request,
+    @Param('id') id: string,
+  ) {
+    return this.appointments.revalidateDocuments(
+      currentUser(request),
+      id,
+    );
+  }
+
   @Post(':id/accept-equivalence')
   acceptEquivalence(
     @Req() request: Request,

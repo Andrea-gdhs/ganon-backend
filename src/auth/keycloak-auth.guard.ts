@@ -89,7 +89,16 @@ export class KeycloakAuthGuard implements CanActivate {
     }
 
     const user = await this.mapUser(subject, role);
+
+    const notificationAudience =
+      role === 'buyer'
+        ? ['auxiliar', 'auxiliary', 'auxiliar de compras', 'auxiliar_compras']
+            .some(value => roles.has(value))
+          ? 'auxiliar' as const
+          : 'buyer' as const
+        : undefined;
     request.user = {
+      notificationAudience,
       ...user,
       subject,
       name:

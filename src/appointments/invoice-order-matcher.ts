@@ -1,6 +1,8 @@
+import { createHash } from 'crypto';
 export type MatchStatus = 'validated' | 'review_required' | 'blocked';
 
 export interface InvoiceMatchLine {
+  currency?: string | null;
   orderNumber: string;
   lineId: string;
   lineNumber?: number | string | null;
@@ -9,6 +11,7 @@ export interface InvoiceMatchLine {
   unit: string;
   unitPrice: string | number | null;
   priceIncludesTax?: boolean | null;
+  syncSource?: string | null;
   taxRate?: string | number | null;
   quantityOrdered: string | number | null;
   physicalDelivered: string | number | null;
@@ -61,6 +64,7 @@ export interface InvoiceAnalysisLine {
 }
 
 export interface InvoiceAnalysis {
+  currency?: string | null;
   uuid: string;
   number: string;
   supplierRfc: string;
@@ -195,36 +199,27 @@ function normalizeRfc(value: unknown): string {
   return scalarText(value).toUpperCase().replace(/[\s-]+/g, '');
 }
 
+function fiscalNumber(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+
+  const parsed = Number(value);
+
+  return Number.isFinite(parsed) && parsed >= 0
+    ? parsed
+    : null;
+}
+
 function resolveLineTaxRate(
   invoiceLine: InvoiceAnalysisLine,
-  invoice: InvoiceAnalysis,
-  poLine: InvoiceMatchLine,
+  _invoice: InvoiceAnalysis,
+  _poLine: InvoiceMatchLine,
 ): number | null {
-  const parseRate = (raw: unknown): number | null => {
-    if (raw === null || raw === undefined || raw === '') return null;
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0) return null;
-    return n > 1 ? n / 100 : n;
-  };
-  const explicitLineRate = parseRate(invoiceLine.taxRate);
-  if (explicitLineRate !== null) return explicitLineRate;
+  const rate = fiscalNumber(invoiceLine.taxRate);
 
-  const lineAmount = Number(invoiceLine.amount);
-  const lineTax = Number(invoiceLine.taxAmount);
-  if (Number.isFinite(lineAmount) && lineAmount > 0 && Number.isFinite(lineTax) && lineTax >= 0) {
-    return Number((lineTax / lineAmount).toFixed(6));
-  }
+  if (rate === null || rate > 1) return null;
 
-  const explicitInvRate = parseRate(invoice.taxRate);
-  if (explicitInvRate !== null) return explicitInvRate;
-
-  const subtotal = Number(invoice.subtotal);
-  const total = Number(invoice.total);
-  if (Number.isFinite(subtotal) && subtotal > 0 && Number.isFinite(total) && total >= subtotal) {
-    return Number(((total - subtotal) / subtotal).toFixed(6));
-  }
-
-  return parseRate(poLine.taxRate);
+  return rate;
 }
 
 function normalizeDescription(value: unknown): string {
@@ -495,6 +490,7 @@ export function compareInvoiceAnalyses(params: {
         receiverRfc: invoice.receiverRfc,
         subtotal: invoice.subtotal,
         total: invoice.total,
+      currency: invoice.currency ?? null,
         rfcValidated: false,
         candidateOrders: [],
         identifiedOrders: [],
@@ -547,6 +543,7 @@ export function compareInvoiceAnalyses(params: {
         receiverRfc: invoice.receiverRfc,
         subtotal: invoice.subtotal,
         total: invoice.total,
+      currency: invoice.currency ?? null,
         rfcValidated: normalizeRfc(invoice.supplierRfc) === expectedRfc && Boolean(expectedRfc),
         candidateOrders: [],
         identifiedOrders: [],
@@ -638,6 +635,7 @@ export function compareInvoiceAnalyses(params: {
         effectiveQuantity: string | number | null;
         effectiveUnitPrice: string | number | null;
         conversionFactor: number | null;
+        fiscalDiagnostic: Record<string, unknown>;
         issues: string[];
       }> = [];
       for (const order of scope) {
@@ -727,30 +725,233 @@ export function compareInvoiceAnalyses(params: {
             issues.push(`Unidad incompatible: factura "${invoiceLine.unit || 'sin unidad'}" vs OC "${line.unit || 'sin unidad'}".`);
           }
           const taxRate = resolveLineTaxRate(invoiceLine, invoice, line);
-          const poUnitPriceNum = Number(line.unitPrice);
-          const poIncludesTax = line.priceIncludesTax === true;
-          const normalizedPoPrice =
-            Number.isFinite(poUnitPriceNum) && taxRate !== null && taxRate > 0 && poIncludesTax
-              ? Number((poUnitPriceNum / (1 + taxRate)).toFixed(6))
-              : line.unitPrice;
-          const effectivePriceNum = Number(effectiveUnitPrice);
-          const normalizedPoPriceNum = Number(normalizedPoPrice);
-          const pricesMatch =
-            parseDecimal(effectiveUnitPrice) &&
-            parseDecimal(normalizedPoPrice) &&
-            (decimalEquals(effectiveUnitPrice, normalizedPoPrice) ||
-              (poIncludesTax && taxRate !== null && taxRate > 0 && Number.isFinite(effectivePriceNum) && Number.isFinite(normalizedPoPriceNum) && Math.abs(effectivePriceNum - normalizedPoPriceNum) <= 0.01));
+          const poPrice = fiscalNumber(line.unitPrice);
+          const invoicePrice = fiscalNumber(effectiveUnitPrice);
+          const originalAmount = fiscalNumber(invoiceLine.amount);
+          const taxAmount = fiscalNumber(invoiceLine.taxAmount);
+          const poTaxRate = fiscalNumber(line.taxRate);
 
-          if (!parseDecimal(effectiveUnitPrice) || !parseDecimal(line.unitPrice) || !pricesMatch) {
-            if (conversion || (poIncludesTax && taxRate !== null && taxRate > 0)) {
-              const rateLabel = taxRate !== null ? `${(taxRate * 100).toFixed(2)}%` : 'N/D';
-              issues.push(
-                `${line.itemCode}: precio convertido de factura $${Number(effectiveUnitPrice).toFixed(2)} por ${line.unit || 'unidad'} frente a precio OC normalizado sin IVA $${Number(normalizedPoPrice).toFixed(2)} (OC original $${Number(line.unitPrice).toFixed(4)} ${poIncludesTax ? 'con impuesto' : 'sin impuesto'}, tasa ${rateLabel}).`,
-              );
-            } else {
-              issues.push(`Precio unitario de factura (${String(unitPrice)}) distinto al de la OC (${String(line.unitPrice)}).`);
-            }
+          const validPrices =
+            poPrice !== null &&
+            invoicePrice !== null &&
+            Boolean(parseDecimal(effectiveUnitPrice)) &&
+            Boolean(parseDecimal(line.unitPrice));
+
+          const directMatch =
+            validPrices &&
+            decimalEquals(effectiveUnitPrice, line.unitPrice);
+
+          const consistentTax =
+            taxRate !== null &&
+            originalAmount !== null &&
+            originalAmount > 0 &&
+            taxAmount !== null &&
+            Math.abs(originalAmount * taxRate - taxAmount) <= 0.01;
+
+          const normalizedPoPrice =
+            poPrice !== null && taxRate !== null && consistentTax
+              ? Number((poPrice / (1 + taxRate)).toFixed(8))
+              : null;
+
+          const normalizedDifference =
+            normalizedPoPrice !== null && invoicePrice !== null
+              ? Number((normalizedPoPrice - invoicePrice).toFixed(8))
+              : null;
+
+          const fiscalMatch =
+            validPrices &&
+            taxRate !== null &&
+            consistentTax &&
+            normalizedDifference !== null &&
+            Math.abs(normalizedDifference) <= 0.00005;
+
+          const fiscalSourcePolicy = process.env.NETSUITE_SUITELET2_PRICE_BASIS === 'gross'
+            && line.syncSource === 'suitelet_2';
+
+          const verifiedFiscalBasis =
+            (
+              line.priceIncludesTax === true ||
+              (
+                fiscalSourcePolicy &&
+                line.priceIncludesTax !== false
+              )
+            ) &&
+            poTaxRate !== null &&
+            taxRate !== null &&
+            Math.abs(poTaxRate - taxRate) <= 0.000001;
+
+          let fiscalStatus = 'DIFERENCIA_COMERCIAL_REAL';
+
+          if (directMatch && line.priceIncludesTax !== true) {
+            fiscalStatus = 'PRECIO_COINCIDENTE_DIRECTO';
+          } else if (fiscalMatch && verifiedFiscalBasis) {
+            fiscalStatus = 'PRECIO_COINCIDENTE_FISCAL';
+          } else if (
+            fiscalMatch &&
+            taxRate !== null &&
+            taxRate > 0 &&
+            line.priceIncludesTax !== false
+          ) {
+            fiscalStatus = 'POSIBLE_COINCIDENCIA_FISCAL';
+          } else if (
+            !validPrices ||
+            !consistentTax ||
+            line.priceIncludesTax === true
+          ) {
+            fiscalStatus = 'INFORMACION_FISCAL_INSUFICIENTE';
           }
+
+          // GANON COMMERCIAL PRICE TOLERANCE
+
+          const commercialBasisVerified =
+            validPrices &&
+            consistentTax &&
+            poTaxRate !== null &&
+            taxRate !== null &&
+            Math.abs(poTaxRate - taxRate) <= 0.000001 &&
+            (
+              verifiedFiscalBasis ||
+              line.priceIncludesTax === false
+            );
+
+          const commercialPoPrice =
+            commercialBasisVerified
+              ? verifiedFiscalBasis
+                ? normalizedPoPrice
+                : poPrice
+              : null;
+
+          const commercialQuantity = Number(effectiveQuantity);
+
+          const configuredTolerancePct = Number(
+            process.env.GANON_PRICE_TOLERANCE_PCT ?? '0.5'
+          );
+
+          const commercialTolerancePct =
+            Number.isFinite(configuredTolerancePct) &&
+            configuredTolerancePct > 0 &&
+            configuredTolerancePct <= 0.5
+              ? configuredTolerancePct
+              : 0;
+
+          const commercialUnitDifference =
+            commercialPoPrice !== null &&
+            commercialPoPrice > 0 &&
+            invoicePrice !== null &&
+            invoicePrice > 0
+              ? Number(
+                  Math.abs(commercialPoPrice - invoicePrice).toFixed(8)
+                )
+              : null;
+
+          const commercialVariationPct =
+            commercialUnitDifference !== null &&
+            commercialPoPrice !== null &&
+            commercialPoPrice > 0
+              ? commercialUnitDifference / commercialPoPrice * 100
+              : null;
+
+          const commercialAmountDifference =
+            commercialUnitDifference !== null &&
+            Number.isFinite(commercialQuantity) &&
+            commercialQuantity > 0
+              ? commercialUnitDifference * commercialQuantity
+              : null;
+
+          const commercialWithinTolerance =
+            commercialBasisVerified &&
+            commercialVariationPct !== null &&
+            commercialUnitDifference !== null &&
+            commercialAmountDifference !== null &&
+            commercialUnitDifference > 0.00005 &&
+            commercialVariationPct <= commercialTolerancePct;
+
+          const invoiceCurrency = String(
+            invoice.currency ?? ''
+          ).trim().toUpperCase();
+
+          const poCurrency = String(
+            line.currency ?? ''
+          ).trim().toUpperCase();
+
+          const authorizedCurrency = String(
+            process.env.GANON_PRICE_TOLERANCE_CURRENCY ?? 'MXN'
+          ).trim().toUpperCase();
+
+          const currencyVerified =
+            authorizedCurrency === 'MXN' &&
+            invoiceCurrency === authorizedCurrency &&
+            poCurrency === authorizedCurrency;
+
+          const commercialTolerance = {
+            invoiceCurrency,
+            poCurrency,
+            currencyVerified,
+            basisVerified: commercialBasisVerified,
+            referencePoPrice: commercialPoPrice,
+            invoicePrice,
+            quantity: commercialQuantity,
+            unitDifference: commercialUnitDifference,
+            variationPct: commercialVariationPct,
+            amountDifference: commercialAmountDifference,
+            tolerancePct: commercialTolerancePct,
+            withinTolerance:
+              commercialWithinTolerance && currencyVerified,
+            priceIssue: null as string | null,
+          };
+
+          const fiscalDiagnostic = {
+            commercialTolerance,
+            status: fiscalStatus,
+            originalPoPrice: poPrice,
+            originalInvoicePrice: fiscalNumber(invoiceLine.unitPrice),
+            invoiceUnitPrice: invoicePrice,
+            taxRate,
+            taxAmount,
+            normalizedPoPrice,
+            originalDifference:
+              poPrice !== null && invoicePrice !== null
+                ? Number((poPrice - invoicePrice).toFixed(8))
+                : null,
+            normalizedDifference,
+            verifiedFiscalBasis,
+            syncSource: line.syncSource ?? null,
+            priceCalculation: line.syncSource === 'suitelet_2'
+              ? 'ORDER_AMOUNT_DIVIDED_BY_QUANTITY'
+              : 'UNKNOWN',
+            automaticFiscalAnalysis: true,
+            taxSource: taxRate !== null ? 'invoice_line' : null,
+            fiscalBasis:
+              line.priceIncludesTax === true ? 'gross' :
+              line.priceIncludesTax === false ? 'net' : 'unknown',
+          };
+
+          const issuesBeforePriceCheck = issues.length;
+
+          if (fiscalStatus === 'POSIBLE_COINCIDENCIA_FISCAL') {
+            issues.push(
+              `${line.itemCode}: posible coincidencia fiscal. Precio OC ${poPrice}, factura ${invoicePrice}, impuesto ${(taxRate! * 100).toFixed(2)}%, precio normalizado ${normalizedPoPrice}. Base fiscal pendiente de verificar.`,
+            );
+          } else if (
+            fiscalStatus !== 'PRECIO_COINCIDENTE_DIRECTO' &&
+            fiscalStatus !== 'PRECIO_COINCIDENTE_FISCAL'
+          ) {
+            issues.push(
+              conversion
+                ? `${line.itemCode}: precio convertido de factura $${Number(effectiveUnitPrice).toFixed(2)} por ${line.unit || 'unidad'} frente a precio OC $${Number(line.unitPrice).toFixed(2)}.`
+                : `Precio unitario de factura (${String(unitPrice)}) distinto al de la OC (${String(line.unitPrice)}).`,
+            );
+          }
+
+          if (
+            commercialWithinTolerance &&
+            fiscalStatus !== 'POSIBLE_COINCIDENCIA_FISCAL' &&
+            issues.length === issuesBeforePriceCheck + 1
+          ) {
+            commercialTolerance.priceIssue =
+              issues[issuesBeforePriceCheck];
+          }
+
           if (!parseDecimal(amount) || !parseDecimal(quantity) || !parseDecimal(unitPrice) ||
               !decimalProductEquals(quantity, unitPrice, amount)) {
             issues.push('El importe de la partida no coincide exactamente con cantidad por precio unitario.');
@@ -768,6 +969,7 @@ export function compareInvoiceAnalyses(params: {
             effectiveQuantity,
             effectiveUnitPrice,
             conversionFactor: conversion ? conversion.factor : null,
+            fiscalDiagnostic,
             issues,
           });
         }
@@ -976,6 +1178,7 @@ export function compareInvoiceAnalyses(params: {
           ...(chosen.descriptionMatch ? ['description_support'] : []),
         ],
         differences: chosen.issues,
+        fiscalDiagnostic: chosen.fiscalDiagnostic,
       });
     }
 
@@ -1030,6 +1233,7 @@ export function compareInvoiceAnalyses(params: {
       receiverRfc: invoice.receiverRfc,
       subtotal: invoice.subtotal,
       total: invoice.total,
+      currency: invoice.currency ?? null,
       rfcValidated: true,
       candidateOrders: [...invoiceCandidateOrders],
       identifiedOrders,
@@ -1068,7 +1272,308 @@ export function compareInvoiceAnalyses(params: {
       .filter((order) => !identifiedOrderNumbers.has(order.orderNumber))
       .map((order) => order.orderNumber)
     : [];
+  // GANON COMMERCIAL REVIEW CANDIDATE
+
+  const permittedPriceIssues = new Set<string>();
+  let affectedLines = 0;
+  let accumulatedDifference = 0;
+
+  const configuredMaxAmount = Number(
+    process.env.GANON_PRICE_TOLERANCE_MAX_AMOUNT ?? '0'
+  );
+
+  const validMaxAmount =
+    Number.isFinite(configuredMaxAmount) &&
+    configuredMaxAmount > 0;
+
+  const toleranceEnabled =
+    process.env.GANON_PRICE_TOLERANCE_ENABLED === 'true';
+
+  const invoiceDifferenceTotals: Array<{
+    uuid: string;
+    number: string;
+    currency: string;
+    difference: number;
+    withinLimit: boolean;
+  }> = [];
+  let commercialCandidate = true;
+
+  const asRecords = (value: unknown): Array<Record<string, unknown>> =>
+    Array.isArray(value) ? value : [];
+
+  for (const invoice of matchResults) {
+    let invoiceAccumulatedDifference = 0;
+
+    const matched = asRecords(invoice.matchedLines);
+    const unmatched = asRecords(invoice.unmatchedLines);
+
+    if (
+      invoice.rfcValidated !== true ||
+      !matched.length ||
+      unmatched.length
+    ) {
+      commercialCandidate = false;
+    }
+
+    for (const line of matched) {
+      const fiscal = line.fiscalDiagnostic as
+        Record<string, unknown> | undefined;
+
+      const tolerance = fiscal?.commercialTolerance as
+        Record<string, unknown> | undefined;
+
+      const lineIssues = Array.isArray(line.differences)
+        ? line.differences.map(String)
+        : [];
+
+      if (
+        !['exact_code', 'approved_equivalence']
+          .includes(String(line.matchMethod))
+      ) {
+        commercialCandidate = false;
+      }
+
+      if (tolerance?.currencyVerified !== true) {
+        commercialCandidate = false;
+      }
+
+      if (!lineIssues.length) continue;
+
+      const priceIssue = String(tolerance?.priceIssue || '');
+      const difference = Number(tolerance?.amountDifference);
+
+      if (
+        tolerance?.basisVerified !== true ||
+        tolerance?.withinTolerance !== true ||
+        !priceIssue ||
+        lineIssues.length !== 1 ||
+        lineIssues[0] !== priceIssue ||
+        !Number.isFinite(difference) ||
+        difference <= 0
+      ) {
+        commercialCandidate = false;
+        continue;
+      }
+
+      permittedPriceIssues.add(priceIssue);
+      affectedLines++;
+      accumulatedDifference += difference;
+      invoiceAccumulatedDifference += difference;
+    }
+
+    const withinLimit =
+      validMaxAmount &&
+      Number.isFinite(invoiceAccumulatedDifference) &&
+      invoiceAccumulatedDifference <= configuredMaxAmount;
+
+    invoiceDifferenceTotals.push({
+      uuid: String(invoice.uuid || ''),
+      number: String(invoice.number || ''),
+      currency: String(invoice.currency || ''),
+      difference: invoiceAccumulatedDifference,
+      withinLimit,
+    });
+
+    if (!withinLimit) {
+      commercialCandidate = false;
+    }
+  }
+
+  const onlyPriceDifferences =
+    inconsistencies.length > 0 &&
+    inconsistencies.every(message =>
+      permittedPriceIssues.has(String(message))
+    );
+
+  // GANON COMMERCIAL ACCEPTANCE SNAPSHOT
+
+  const commercialAcceptanceSnapshot = {
+    reservedOrders: params.reservedOrders,
+    invoices: params.invoices,
+    matchedInvoices: matchResults,
+    documentedLinesByOrder,
+    inconsistencies: [...new Set(inconsistencies)],
+    invoiceDifferenceTotals,
+    accumulatedDifference,
+    maxAmount: configuredMaxAmount,
+    tolerancePct: Number(
+      process.env.GANON_PRICE_TOLERANCE_PCT ?? '0.5'
+    ),
+    currency:
+      process.env.GANON_PRICE_TOLERANCE_CURRENCY ?? 'MXN',
+  };
+
+  const commercialAnalysisHash = createHash('sha256')
+    .update(JSON.stringify(commercialAcceptanceSnapshot))
+    .digest('hex');
+
+  // GANON TEMPORARY DOCUMENT REVIEW
+
+  const temporaryReviewEnabled =
+    process.env.NODE_ENV !== 'production' &&
+    process.env.GANON_DOCUMENT_REVIEW_TEST_MODE === 'true';
+
+  const temporaryReviewCandidate =
+    temporaryReviewEnabled &&
+    status === 'review_required' &&
+    documentValidationStatus === 'validated' &&
+    inconsistencies.length > 0 &&
+    proposedEquivalences.length === 0 &&
+    matchResults.length > 0 &&
+    matchResults.every(invoice =>
+      invoice.rfcValidated === true &&
+      Array.isArray(invoice.matchedLines) &&
+      invoice.matchedLines.length > 0 &&
+      Array.isArray(invoice.unmatchedLines) &&
+      invoice.unmatchedLines.length === 0
+    ) &&
+    params.reservedOrders.every(order =>
+      identifiedOrderNumbers.has(order.orderNumber)
+    );
+
+  // GANON MANUAL REVIEW CANDIDATE
+
+  const manualReviewEnabled =
+    process.env.GANON_MANUAL_REVIEW_CONFIRMATION_ENABLED === 'true';
+
+  const reservedManualOrders = new Set(
+    params.reservedOrders.map(order => order.orderNumber)
+  );
+
+  const getManualOrderNumber = (line: unknown): string => {
+    if (
+      typeof line === 'object' &&
+      line !== null &&
+      'orderNumber' in line &&
+      typeof line.orderNumber === 'string'
+    ) {
+      return line.orderNumber;
+    }
+
+    return '';
+  };
+
+  const getPendingManualOrder = (line: unknown): string => {
+    if (typeof line !== 'object' || line === null) {
+      return '';
+    }
+
+    const record = line as Record<string, unknown>;
+
+    if (
+      !Array.isArray(record.candidateOrders) ||
+      record.candidateOrders.length !== 1 ||
+      !Array.isArray(record.candidateLineIds) ||
+      record.candidateLineIds.length !== 1 ||
+      typeof record.candidateLineIds[0] !== 'string' ||
+      !record.candidateLineIds[0].trim() ||
+      !Array.isArray(record.evidence) ||
+      !record.evidence.includes('pending_equivalence')
+    ) {
+      return '';
+    }
+
+    const order = record.candidateOrders[0];
+    const invoiceOrder = getManualOrderNumber(record.invoiceLine);
+
+    if (
+      typeof order !== 'string' ||
+      !invoiceOrder ||
+      normalizePurchaseOrderNumber(order) !==
+        normalizePurchaseOrderNumber(invoiceOrder)
+    ) {
+      return '';
+    }
+
+    const reservedMatches = [...reservedManualOrders].filter(
+      reserved =>
+        normalizePurchaseOrderNumber(reserved) ===
+        normalizePurchaseOrderNumber(order)
+    );
+
+    return reservedMatches.length === 1
+      ? reservedMatches[0]
+      : '';
+  };
+
+  const manualInvoiceOrders = matchResults.map(invoice => {
+    const matched = Array.isArray(invoice.matchedLines)
+      ? invoice.matchedLines.map(getManualOrderNumber)
+      : [];
+
+    const pending = Array.isArray(invoice.unmatchedLines)
+      ? invoice.unmatchedLines.map(getPendingManualOrder)
+      : [];
+
+    const orders = [...matched, ...pending];
+
+    return {
+      valid:
+        invoice.rfcValidated === true &&
+        Array.isArray(invoice.matchedLines) &&
+        Array.isArray(invoice.unmatchedLines) &&
+        orders.length > 0 &&
+        orders.every(order => reservedManualOrders.has(order)),
+      orders,
+    };
+  });
+
+  const manualMatchedOrders = new Set<string>(
+    manualInvoiceOrders.flatMap(invoice =>
+      invoice.valid ? invoice.orders : []
+    )
+  );
+
+  const manualEligibleOrders = [...manualMatchedOrders];
+
+  const manualReviewCandidate =
+    manualReviewEnabled &&
+    status === 'review_required' &&
+    documentValidationStatus === 'validated' &&
+    inconsistencies.length > 0 &&
+    manualInvoiceOrders.length > 0 &&
+    manualInvoiceOrders.every(invoice => invoice.valid) &&
+    reservedManualOrders.size > 0 &&
+    [...reservedManualOrders].every(order =>
+      manualMatchedOrders.has(order)
+    );
+
+  const commercialReview = {
+    manualReviewEnabled,
+    manualReviewCandidate,
+    manualCanConfirm: false,
+    manualEligibleOrders,
+    temporaryReviewEnabled,
+    temporaryReviewCandidate,
+    analysisHash: commercialAnalysisHash,
+    eligibleOrders: [...identifiedOrderNumbers],
+    eligibleDocumentedLines: documentedLinesByOrder,
+    toleranceEnabled,
+    maxAmount: validMaxAmount ? configuredMaxAmount : null,
+    currency: process.env.GANON_PRICE_TOLERANCE_CURRENCY ?? 'MXN',
+    invoiceDifferenceTotals,
+    candidate:
+      commercialCandidate &&
+      status === 'review_required' &&
+      documentValidationStatus === 'validated' &&
+      affectedLines > 0 &&
+      onlyPriceDifferences &&
+      proposedEquivalences.length === 0 &&
+      params.reservedOrders.every(order =>
+        identifiedOrderNumbers.has(order.orderNumber)
+      ),
+
+    affectedLines,
+    accumulatedDifference: Number(
+      accumulatedDifference.toFixed(8)
+    ),
+
+    // La autorizacion se realizara en el servicio de citas.
+    canConfirm: false,
+  };
+
   return {
+    commercialReview,
     status,
     documentValidationStatus,
     supplierRfcValidated: true,

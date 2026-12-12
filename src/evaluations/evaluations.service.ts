@@ -718,7 +718,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
         const dateLabel = (value: string | null) => value ? value.split('-').reverse().join('/') : 'sin fecha';
         const title = 'Cambio de fecha compromiso';
         const message = `${order.supplier_name} actualizó la fecha compromiso de la OC ${orderNumber} de ${dateLabel(order.current_date)} a ${dateLabel(newDate)}.${reason ? ` Motivo: ${reason}` : ''}`;
-        for (const recipientRole of ['buyer', 'admin', 'cedis']) {
+        for (const recipientRole of ['buyer', 'admin', 'cedis', 'provider']) {
           await manager.query(
             `INSERT INTO purchase_order_commitment_date_notifications
                (id, history_id, supplier_id, po_number, recipient_role, title, message)
@@ -773,6 +773,15 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     const notes = typeof body.notes === 'string' ? body.notes.trim() : null;
     const commitments = Array.isArray(body.commitments) ? body.commitments : null;
     const resetReview = body.resetReview === true;
+
+    const previousReview = resetReview
+      ? (await this.dataSource.query(
+          `SELECT supplier_response_status
+           FROM evaluations
+           WHERE id = $1::uuid`,
+          [id],
+        ))[0]?.supplier_response_status
+      : null;
 
     // Optional full-field update (edit mode)
     const supplierId = typeof body.supplierId === 'string' ? body.supplierId.trim() : null;
@@ -931,11 +940,139 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
         [id, typeof body.comments === 'string' ? body.comments.trim() : notes, resetReview],
       );
     }
+    await this.dataSource.transaction(async (manager) => {
+      await this.notifyEvaluationEvents(manager, id);
+
+      if (resetReview && previousReview === 'review_requested') {
+        await manager.query(
+          `INSERT INTO public.notifications (
+             supplier_id,
+             title,
+             message,
+             notification_type,
+             related_record_id
+           )
+           SELECT
+             e.supplier_id,
+             'Evaluacion corregida y reenviada',
+             'Compras atendio tu solicitud de revision. Consulta nuevamente la evaluacion y responde los compromisos asignados.',
+             'provider:evaluation_resent',
+             e.id
+           FROM evaluations e
+           WHERE e.id = $1::uuid
+             AND e.status = 'published'
+             AND e.supplier_response_status IS NULL
+             AND NOT EXISTS (
+               SELECT 1
+               FROM public.notifications n
+               WHERE n.supplier_id = e.supplier_id
+                 AND n.related_record_id = e.id
+                 AND n.notification_type = 'provider:evaluation_resent'
+                 AND n.created_at >= e.updated_at
+             )`,
+          [id],
+        );
+      }
+    });
+
     return this.getEvaluation(id, user);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       throw new BadRequestException(`Error al actualizar evaluación: ${msg}`);
     }
+  }
+
+  private async notifyEvaluationEvents(
+    manager: EntityManager,
+    evaluationId: string,
+  ): Promise<void> {
+    await manager.query(
+      `SELECT pg_advisory_xact_lock(
+         hashtext('ganon_evaluation_notifications'),
+         hashtext($1::text)
+       )`,
+      [evaluationId],
+    );
+
+    await manager.query(
+      `WITH evaluation_context AS (
+         SELECT
+           e.id,
+           e.supplier_id,
+           e.status,
+           e.supplier_response_status,
+           s.name AS supplier_name,
+           EXISTS (
+             SELECT 1
+             FROM evaluation_commitments ec
+             WHERE ec.evaluation_id = e.id
+           ) AS has_commitments
+         FROM evaluations e
+         JOIN suppliers s ON s.id = e.supplier_id
+         WHERE e.id = $1::uuid
+       ),
+       events AS (
+         SELECT
+           e.id,
+           e.supplier_id,
+           'provider:evaluation_available' AS event_type,
+           'Nueva evaluacion disponible' AS title,
+           'Tienes una evaluacion disponible. Consulta tus resultados en el portal.' AS message
+         FROM evaluation_context e
+         WHERE e.status = 'published'
+
+         UNION ALL
+
+         SELECT
+           e.id,
+           e.supplier_id,
+           'provider:commitments_pending',
+           'Compromisos pendientes de aceptar y firmar',
+           'Consulta tu evaluacion y acepta y firma los compromisos asignados.'
+         FROM evaluation_context e
+         WHERE e.status = 'published'
+           AND e.has_commitments
+           AND e.supplier_response_status IS NULL
+
+         UNION ALL
+
+         SELECT
+           e.id,
+           e.supplier_id,
+           'buyer:commitments_pending',
+           'Proveedor con compromisos pendientes',
+           CONCAT(
+             e.supplier_name,
+             ' tiene compromisos pendientes de aceptar y firmar.'
+           )
+         FROM evaluation_context e
+         WHERE e.status = 'published'
+           AND e.has_commitments
+           AND e.supplier_response_status IS NULL
+       )
+       INSERT INTO public.notifications (
+         supplier_id,
+         title,
+         message,
+         notification_type,
+         related_record_id
+       )
+       SELECT
+         e.supplier_id,
+         e.title,
+         e.message,
+         e.event_type,
+         e.id
+       FROM events e
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM public.notifications n
+         WHERE n.supplier_id = e.supplier_id
+           AND n.related_record_id = e.id
+           AND n.notification_type = e.event_type
+       )`,
+      [evaluationId],
+    );
   }
 
   async createEvaluation(user: PortalAuthUser, value: unknown): Promise<Record<string, unknown>> {
@@ -1032,6 +1169,7 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
             [evaluationId, signer.name, `${signer.role} · ${signer.company}`, signer.filePath, index + 1],
           );
         }
+        await this.notifyEvaluationEvents(manager, evaluationId);
       });
     } catch (error) {
       await rm(join(this.filesRoot, evaluationId), { recursive: true, force: true });
@@ -1212,7 +1350,8 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
     }
 
     try {
-      const updated = (await this.dataSource.query(
+      await this.dataSource.transaction(async (manager) => {
+      const updated = (await manager.query(
         `UPDATE evaluations
          SET supplier_response_status = $3,
              supplier_response_text = $4,
@@ -1227,6 +1366,53 @@ async getPortalOrders(supplierId?: string): Promise<Record<string, unknown>[]> {
       if (!updated.length) {
         throw new ConflictException('El proveedor ya respondió a estos compromisos.');
       }
+      await manager.query(
+        `INSERT INTO public.notifications (
+           supplier_id,
+           title,
+           message,
+           notification_type,
+           related_record_id
+         )
+         SELECT
+           e.supplier_id,
+           CASE
+             WHEN e.supplier_response_status = 'accepted'
+             THEN 'Compromisos aceptados y firmados'
+             ELSE 'Solicitud de revision de evaluacion'
+           END,
+           CASE
+             WHEN e.supplier_response_status = 'accepted'
+             THEN CONCAT(
+               'El proveedor ', s.name,
+               ' acepto y firmo los compromisos de la evaluacion.'
+             )
+             ELSE CONCAT(
+               'El proveedor ', s.name,
+               ' solicito revisar los compromisos de la evaluacion. Consulta el modulo de evaluaciones.'
+             )
+           END,
+           CONCAT(
+             recipients.role,
+             ':',
+             CASE
+               WHEN e.supplier_response_status = 'accepted'
+               THEN 'commitments_accepted'
+               ELSE 'evaluation_review_requested'
+             END
+           ),
+           e.id
+         FROM evaluations e
+         JOIN suppliers s ON s.id = e.supplier_id
+         CROSS JOIN (VALUES ('provider'), ('buyer'))
+           AS recipients(role)
+         WHERE e.id = $1::uuid
+           AND e.supplier_id = $2::uuid
+           AND e.supplier_response_status = $3`,
+        [id, user.supplierId, decision],
+      );
+      });
+
     } catch (error) {
       if (signatureFile) await rm(signatureFile, { force: true });
       throw error;
